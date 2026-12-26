@@ -3,7 +3,13 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#f1f6f3" />
+    <meta name="theme-color" content="#f4f6fa" />
+    <script>
+      try {
+        document.documentElement.dataset.appearance = localStorage.getItem('ledger:appearance') || 'system';
+      } catch { document.documentElement.dataset.appearance = 'system'; }
+    </script>
+    <link rel="preload" href="/lake.webp" as="image" />
     <title>家庭记账本 · Family Ledger</title>
     <meta
       name="description"
@@ -15,87 +21,34 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="记账本" />
-    <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/styles.css?v=13" />
   </head>
   <body>
     <!-- ============================================================ 登录 -->
     <div id="authScreen" class="auth">
+      <button type="button" id="authAppearance" aria-label="切换外观"></button>
       <div class="auth__shell">
         <section class="auth__brand">
           <div class="brand">
-            <span class="brand__mark" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M6 3.5h11.5A1.5 1.5 0 0 1 19 5v14.5H6A2.5 2.5 0 0 1 3.5 17V6A2.5 2.5 0 0 1 6 3.5Z" />
-                <path d="M19 15.5H8.5A2.5 2.5 0 0 0 6 18" />
-                <path d="M8 8h7M8 11.5h4.5" />
-              </svg>
-            </span>
+            <img class="brand__mark" src="/icons/icon-192.png" alt="" width="42" height="42">
             <span class="brand__name">家庭记账本</span>
           </div>
 
-          <h1 class="auth__title">各自记账，<br />一起过日子。</h1>
-          <p class="auth__lede">日常花销、家庭收支，随时一起看。</p>
-
-          <svg class="home-art" viewBox="0 0 440 164" aria-hidden="true" fill="none">
-<circle cx="331" cy="62" r="41" fill="#ffbc7a"/>
-<path d="M0 113Q93 38 228 104T440 78V164H0" fill="#528c81"/>
-<path d="M0 114Q65 153 224 103T440 111V164H0" fill="#91bca1"/>
-<path d="M140 134V76l53-48 54 48v58" fill="#fff1cf"/><path d="M247 76h67v58h-67" fill="#f1c396"/>
-<path d="M193 28h75l53 50h-75Z" fill="#ed865a"/><path d="M132 81l61-54 57 54" stroke="#ff9863" stroke-width="9" stroke-linejoin="round"/>
-<path d="M176 134v-28a16 16 0 0132 0v28M264 94h14v18h-14m21-18h14v18h-14" fill="#265451"/>
-<circle cx="193" cy="65" r="9" fill="#e89755"/>
-<g fill="#164a46"><ellipse cx="99" cy="93" rx="20" ry="43"/><ellipse cx="64" cy="113" rx="16" ry="30"/><ellipse cx="367" cy="99" rx="18" ry="38"/></g>
-<path d="M99 89v51m268-41v44M64 113v30" stroke="#ffc589" stroke-width="3"/>
-<path d="M0 130Q110 112 224 137T440 120V164H0" fill="#367466"/>
-<path d="M173 164l17-34 10 1 25 33" fill="#f3cd99"/><path d="M41 39q7-6 14 0 7-6 14 0m208-22q6-5 12 0 6-5 12 0" stroke="#fff3da" stroke-width="2"/>
-</svg><ul class="auth__points">
-            <li>
-              <span class="point__icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-                  <circle cx="9" cy="8" r="3.2" />
-                  <path d="M3.5 19c.6-3 2.9-4.6 5.5-4.6s4.9 1.6 5.5 4.6" />
-                  <path d="M16 5.4a3.2 3.2 0 0 1 0 6.2" />
-                  <path d="M17.4 14.7c2 .6 3.2 2.1 3.6 4.3" />
-                </svg>
-              </span>
-              <div>
-                <b>一本账，两个人</b>
-                <small>用邀请码把家人拉进来，各记各的，随时合看</small>
-              </div>
-            </li>
-            <li>
-              <span class="point__icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="4.5" y="10" width="15" height="10" rx="2.5" />
-                  <path d="M8 10V7.3A4 4 0 0 1 16 7.3V10" />
-                  <circle cx="12" cy="15" r="1.2" />
-                </svg>
-              </span>
-              <div>
-                <b>只有家里人能看到</b>
-                <small>没有邀请码进不来，账本不对外公开</small>
-              </div>
-            </li>
-            <li>
-              <span class="point__icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M7 16.5a4.5 4.5 0 0 1-.4-9A5.5 5.5 0 0 1 17 9.2a3.9 3.9 0 0 1 .6 7.3" />
-                  <path d="M12 12v7.5M9.4 17l2.6 2.6 2.6-2.6" />
-                </svg>
-              </span>
-              <div>
-                <b>断网也能记</b>
-                <small>先存在手机上，联网后自动补传，不会丢</small>
-              </div>
-            </li>
-          </ul>
+          <div class="auth__story">
+            <h1 class="auth__title">各自记账，<br>一起生活。</h1>
+            <p class="auth__lede">一本家庭账，随时查看彼此的收支。</p>
+          </div>
+          <div class="auth__features">
+            <span><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2 20a7 7 0 0114 0M16 5a3.5 3.5 0 010 6.5M18 14q4 1 4 6"/></svg>家庭共享</span>
+            <span><svg viewBox="0 0 24 24"><path d="M3 20h18M6 15V9m6 6V4m6 11v-4"/></svg>收支统计</span>
+            <span><svg viewBox="0 0 24 24"><path d="M6 18a5 5 0 01-1-10 7 7 0 0113 1 4.5 4.5 0 01.5 9M9 15l2.5 2.5L16 13"/></svg>离线记录</span>
+          </div>
         </section>
-
         <section class="auth__form">
           <div class="authcard">
             <div class="authcard__head">
               <h2 id="authTitle">欢迎回来</h2>
-              <p id="authSub">用你注册时的用户名和密码登录</p>
+              <p id="authSub">登录你的家庭记账本</p>
             </div>
 
             <div class="segmented" id="authMode" data-mode="login" role="tablist" aria-label="登录或注册">
@@ -112,20 +65,20 @@
                     <circle cx="12" cy="8.5" r="3.6" />
                     <path d="M5 20c.8-3.6 3.6-5.6 7-5.6s6.2 2 7 5.6" />
                   </svg>
-                  <input id="username" name="username" type="text" autocomplete="username" aria-describedby="usernameHint" autocapitalize="none" autocorrect="off" spellcheck="false" />
+                  <input id="username" placeholder="输入用户名" name="username" type="text" autocomplete="username" aria-describedby="usernameHint" autocapitalize="none" autocorrect="off" spellcheck="false" />
                 </span>
-                <span class="field__hint" id="usernameHint">3–20 位字母、数字或下划线，登录用，之后不能改</span>
+                <span class="field__hint" id="usernameHint">3–20 位字母、数字或下划线，注册后不可修改</span>
               </label>
 
               <label class="field" id="displayNameField" hidden>
-                <span class="field__label">怎么称呼你</span>
+                <span class="field__label">昵称</span>
                 <span class="field__box">
                   <svg class="field__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M4.5 19.5v-1.2c0-2 1.6-3.4 3.6-3.4h3.8c2 0 3.6 1.4 3.6 3.4v1.2" />
                     <circle cx="10" cy="8.4" r="3.4" />
                     <path d="M16.6 13.6 19 16l-.4 2.4" />
                   </svg>
-                  <input id="displayName" name="displayName" type="text" autocomplete="nickname" aria-describedby="displayNameHint" maxlength="10" />
+                  <input id="displayName" placeholder="输入昵称" name="displayName" type="text" autocomplete="nickname" aria-describedby="displayNameHint" maxlength="10" />
                 </span>
                 <span class="field__hint" id="displayNameHint">家人会在每笔账上看到这个名字</span>
               </label>
@@ -137,7 +90,7 @@
                     <rect x="4.5" y="10" width="15" height="10" rx="2.5" />
                     <path d="M8 10V7.3A4 4 0 0 1 16 7.3V10" />
                   </svg>
-                  <input id="password" name="password" type="password" autocomplete="current-password" aria-describedby="passwordHint" autocapitalize="off" autocorrect="off" />
+                  <input id="password" placeholder="输入密码" name="password" type="password" autocomplete="current-password" aria-describedby="passwordHint" autocapitalize="off" autocorrect="off" />
                   <button type="button" id="peekPassword" class="field__peek" aria-label="显示密码">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <path d="M2.8 12S6.3 6.2 12 6.2 21.2 12 21.2 12 17.7 17.8 12 17.8 2.8 12 2.8 12Z" />
@@ -156,7 +109,7 @@
               </button>
             </form>
 
-            <p class="authcard__foot" id="authHint">还没有账号？切到「注册」，10 秒就好。</p>
+            <p class="authcard__foot" id="authHint" aria-live="polite"></p>
           </div>
         </section>
       </div>
@@ -166,13 +119,7 @@
     <div id="appScreen" class="shell" hidden>
       <aside class="sidebar">
         <div class="brand brand--side">
-          <span class="brand__mark" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M6 3.5h11.5A1.5 1.5 0 0 1 19 5v14.5H6A2.5 2.5 0 0 1 3.5 17V6A2.5 2.5 0 0 1 6 3.5Z" />
-              <path d="M19 15.5H8.5A2.5 2.5 0 0 0 6 18" />
-              <path d="M8 8h7M8 11.5h4.5" />
-            </svg>
-          </span>
+          <img class="brand__mark" src="/icons/icon-192.png" alt="" width="42" height="42">
           <span class="brand__name" id="sideHousehold">家庭记账本</span>
         </div>
 
@@ -206,6 +153,7 @@
 
       <div class="workspace">
         <header class="topbar">
+          <h1 id="pageTitle">记一笔</h1>
           <div class="months">
             <button type="button" class="iconbtn" id="monthPrev" aria-label="上个月">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 6.5 8.5 12l6 5.5" /></svg>
@@ -218,7 +166,7 @@
 
           <div class="topbar__right">
             <button type="button" class="scopebtn" id="scopeToggle" data-scope="all" aria-label="切换数据范围">
-              <span class="scopebtn__dot" aria-hidden="true"></span>
+              <svg viewBox="0 0 24 24" class="scope-icon" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2 20a7 7 0 0114 0"/><path class="family-member" d="M16 5a3.5 3.5 0 010 6.5M18 14q4 1 4 6"/></svg>
               <span id="scopeText">全家</span>
             </button>
           </div>
@@ -253,7 +201,7 @@
     <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
     <div id="modal" class="modal" hidden></div>
 
-    <script src="/app.js" type="module"></script>
+    <script src="/app.js?v=13" type="module"></script>
   </body>
 </html>
 

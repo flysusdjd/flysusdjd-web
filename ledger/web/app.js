@@ -65,7 +65,33 @@ const CATEGORY_ICON = {
   红包: 'gift',
 };
 
-const catIcon = (name) => icon(CATEGORY_ICON[name] || 'other');
+const catIcon = (name) => icon(CATEGORY_ICON[name] || 'other', 'glyph-' + (CATEGORY_ICON[name] || 'other'));
+
+const appearanceNames = { system: '跟随系统', light: '浅色', dark: '深色' };
+const prefersDark = matchMedia('(prefers-color-scheme: dark)');
+const root = document.documentElement;
+function paintAppearance() {
+  const mode = root.dataset.appearance;
+  const dark = mode === 'dark' || (mode === 'system' && prefersDark.matches);
+  root.dataset.tone = dark ? 'dark' : 'light';
+  $('meta[name="theme-color"]').content = dark ? '#101114' : '#f4f6fa';
+  const toggle = $('#authAppearance');
+  toggle.innerHTML = dark
+    ? '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19m0-14-1.5 1.5m-11 11L5 19"/></svg>'
+    : '<svg viewBox="0 0 24 24"><path d="M20.5 14a9 9 0 01-10.7-11A9 9 0 1020.5 14Z"/></svg>';
+  toggle.title = dark ? '切换到浅色' : '切换到深色';
+  toggle.setAttribute('aria-label', toggle.title);
+}
+function setAppearance(mode) {
+  root.dataset.appearance = mode;
+  try { localStorage.setItem('ledger:appearance',mode); } catch {}
+  paintAppearance();
+}
+$('#authAppearance').addEventListener('click', () => {
+  setAppearance(root.dataset.tone === 'dark' ? 'light' : 'dark');
+});
+prefersDark.addEventListener?.('change',paintAppearance);
+paintAppearance();
 
 /* ------------------------------------------------------------------ 工具 */
 
@@ -73,7 +99,7 @@ const pad = (n) => String(n).padStart(2, '0');
 
 /* 触屏和键盘两套提示 */
 const isTouch = () => window.innerWidth <= 860 || window.matchMedia('(pointer: coarse)').matches;
-const saveHint = () => (isTouch() ? '选好分类就能保存' : '电脑上可以直接按数字键，回车保存。');
+const saveHint = () => (isTouch() ? '确认金额和分类后保存' : '可用数字键输入，按回车保存');
 
 const todayStr = () => {
   const d = new Date();
@@ -407,8 +433,9 @@ function setAuthMode(mode) {
   });
   const isReg = mode === 'register';
   $('#authTitle').textContent = isReg ? '创建你的账本' : '欢迎回来';
-  $('#authSub').textContent = isReg ? '填一个用户名和密码就能开始，稍后再邀请家人' : '用你注册时的用户名和密码登录';
+  $('#authSub').textContent = isReg ? '注册后即可邀请家人一起记账' : '登录你的家庭记账本';
   $('#displayNameField').hidden = !isReg;
+  $('#usernameHint').hidden = $('#passwordHint').hidden = !isReg;
   $('#authSubmitText').textContent = isReg ? '创建账号' : '登录';
   $('#password').setAttribute('autocomplete', isReg ? 'new-password' : 'current-password');
   $('#authSubmit').dataset.mode = mode;
@@ -448,10 +475,8 @@ function syncAuthButton() {
   const v = authValidity();
   const btn = $('#authSubmit');
   btn.disabled = !v.ok;
-  if (!v.ok) $('#authHint').textContent = v.reason;
-  else
-    $('#authHint').textContent =
-      authMode.mode === 'register' ? '注册后可以在「我的」里生成邀请码，把家人拉进来' : '还没有账号？切到「注册」，10 秒就好。';
+  const editing = $('#username').value.length > 0 || $('#password').value.length > 0;
+  $('#authHint').textContent = editing && !v.ok ? v.reason : '';
 }
 
 function showAuth() {
@@ -465,7 +490,7 @@ function showAuth() {
   document.body.classList.remove('is-app');
   setAuthMode('login');
   $('#password').value = '';
-  setTimeout(() => $('#username').focus(), 50);
+  if (!isTouch() && document.activeElement === document.body) $('#username').focus({ preventScroll: true });
 }
 
 function showApp() {
@@ -627,6 +652,8 @@ function paintScope() {
 function setView(name, { silent = false } = {}) {
   if (!silent && name !== state.view) state.scrollMap.set(state.view, window.scrollY);
   state.view = name;
+  $('#appScreen').dataset.page = name;
+  $('#pageTitle').textContent = { add:'记一笔', list:'账单明细', stats:'收支统计', me:'我的家庭' }[name];
   if (name === 'me' && !state.binLoading && !state.bin.length) loadBin();
   $$('.nav__item').forEach((b) => {
     const on = b.dataset.view === name;
@@ -670,7 +697,7 @@ function rangeBounds(r) {
 /** 「本月 / 这段时间 / 这一天」，统计文案用 */
 function rangeNameCN() {
   const k = state.range.kind;
-  if (k === 'month') return '本月';
+  if (k === 'month') return state.range.month === todayYmd().slice(0,7) ? '本月' : Number(state.range.month.slice(5)) + ' 月';
   if (k === 'day') return '这一天';
   return '这段时间';
 }
@@ -739,6 +766,8 @@ const pick = {
   loading: false,
 };
 const monthAggCache = new Map();
+let pickRequest = 0;
+const monthCacheKey = month => [boxKey(),state.scope,month].join(':');
 
 const PRESETS = [
   { key: 'thisMonth', label: '本月' },
@@ -771,8 +800,11 @@ function popEl() {
 }
 
 async function loadPickMonth(month) {
-  if (monthAggCache.has(month)) {
-    pick.data = monthAggCache.get(month);
+  const request = ++pickRequest;
+  const cacheKey = monthCacheKey(month);
+  if (monthAggCache.has(cacheKey)) {
+    pick.loading = false;
+    pick.data = monthAggCache.get(cacheKey);
     renderPick();
     return;
   }
@@ -790,14 +822,20 @@ async function loadPickMonth(month) {
       cur.count += 1;
       map.set(e.occurred_on, cur);
     });
+    if (request !== pickRequest) return;
     if (monthAggCache.size > 24) monthAggCache.clear();
-    monthAggCache.set(month, map);
+    monthAggCache.set(cacheKey, map);
     if (month === pick.month) pick.data = map;
   } catch {
-    if (month === pick.month) pick.data = new Map();
+    if (request === pickRequest && month === pick.month) pick.data = new Map();
   } finally {
+    if (request !== pickRequest) return;
     pick.loading = false;
-    if (!$('#pop').hidden) renderPick();
+    if (!popEl().hidden) {
+      const day = document.activeElement?.dataset?.day;
+      renderPick();
+      if (day) popEl().querySelector(`[data-day="${day}"]`)?.focus({ preventScroll:true });
+    }
   }
 }
 
@@ -806,7 +844,7 @@ function openPick() {
   pick.mode = 'days';
   pick.month = r.kind === 'month' ? r.month : (r.day || r.from || todayYmd()).slice(0, 7);
   pick.sel = r.kind === 'day' ? r.day : r.kind === 'range' ? r.from : todayYmd();
-  pick.data = monthAggCache.get(pick.month) || new Map();
+  pick.data = monthAggCache.get(monthCacheKey(pick.month)) || new Map();
   renderPick();
   const pop = popEl();
   $('#popBack').hidden = false;
@@ -944,7 +982,7 @@ popEl().addEventListener('click', (ev) => {
       const [py, pm] = pick.month.split('-').map(Number);
       const d = new Date(py, pm - 1 + step, 1);
       pick.month = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}`;
-      pick.data = monthAggCache.get(pick.month) || new Map();
+      pick.data = monthAggCache.get(monthCacheKey(pick.month)) || new Map();
       renderPick();
       loadPickMonth(pick.month);
     } else {
@@ -967,7 +1005,7 @@ popEl().addEventListener('click', (ev) => {
   if (t.dataset.ym) {
     pick.mode = 'days';
     pick.month = t.dataset.ym;
-    pick.data = monthAggCache.get(pick.month) || new Map();
+    pick.data = monthAggCache.get(monthCacheKey(pick.month)) || new Map();
     renderPick();
     loadPickMonth(pick.month);
     return;
@@ -978,14 +1016,15 @@ popEl().addEventListener('click', (ev) => {
     pick.sel = day;
     if (t.dataset.out) {
       pick.month = day.slice(0, 7);
-      pick.data = monthAggCache.get(pick.month) || new Map();
+      pick.data = monthAggCache.get(monthCacheKey(pick.month)) || new Map();
       loadPickMonth(pick.month);
     }
     return goDay(day);
   }
 });
 
-popEl().addEventListener('keydown', (ev) => {
+document.addEventListener('keydown', (ev) => {
+  if (popEl().hidden) return;
   if (ev.key === 'Escape') {
     ev.preventDefault();
     closePick();
@@ -1001,7 +1040,7 @@ popEl().addEventListener('keydown', (ev) => {
   pick.sel = nextDay;
   if (nextDay.slice(0, 7) !== pick.month) {
     pick.month = nextDay.slice(0, 7);
-    pick.data = monthAggCache.get(pick.month) || new Map();
+    pick.data = monthAggCache.get(monthCacheKey(pick.month)) || new Map();
     loadPickMonth(pick.month);
   }
   renderPick();
@@ -1026,6 +1065,7 @@ $('#scopeToggle').addEventListener('click', () => {
 
 let entriesSeq = 0;
 async function loadEntries() {
+  monthAggCache.clear();
   const seq = (entriesSeq += 1);
   const rangeKey=String(queryFor());
   if(state.loadedRange!==rangeKey){state.entries=[];state.rangeEcho=null}
@@ -1126,8 +1166,13 @@ function renderAdd() {
   const cats = state.categories.filter((c) => c.direction === d.direction);
   const cents = draftCents(d);
   const canSave = cents > 0 && d.categoryId;
+  const category = cats.find(c => String(c.id) === String(d.categoryId));
+  const shortcuts = ['今天','昨天','前天'].map((label,i) => {
+    const active = d.date === shiftYmd(todayYmd(),-i);
+    return `<button type="button" class="chip ${active ? 'is-active' : ''}" data-date-offset="${-i}" aria-pressed="${active}">${label}</button>`;
+  }).join('');
   const note = !cents
-    ? '先按上面的数字键输入金额'
+    ? '输入金额后即可保存'
     : !d.categoryId
       ? '选一个分类才能保存'
       : '';
@@ -1135,6 +1180,7 @@ function renderAdd() {
   return `
     <div class="compose">
       <section class="card compose__amount">
+        <div class="amount-heading"><span>${d.direction === 'expense' ? '支出金额' : '收入金额'}</span><span class="amount-tag">${escapeAttr(category?.name || '未分类')}</span></div>
         <div class="amount">
           <span class="amount__cur">¥</span>
           <span class="amount__value ${cents ? '' : 'is-zero'}" data-fit="${amountFit()}" aria-live="polite">${draftText(d)}</span>
@@ -1148,7 +1194,8 @@ function renderAdd() {
           <button type="button" data-dir="income" aria-pressed="${d.direction === 'income'}">收入</button>
         </div>
 
-        <div class="catgrid">
+        <div class="detail-label">选择分类</div>
+        <div class="catgrid" role="group" aria-label="分类">
           ${cats
             .map(
               (c) => `<button type="button" class="cat" data-cat="${c.id}" aria-pressed="${String(d.categoryId) === String(c.id)}">
@@ -1159,16 +1206,13 @@ function renderAdd() {
             .join('')}
         </div>
 
+        <div class="detail-label">备注与日期</div>
         <div class="compose__meta">
-          <input class="input" id="draftNote" placeholder="备注（可空）" maxlength="40" value="${escapeAttr(d.note)}" aria-label="备注" />
+          <input class="input" id="draftNote" placeholder="添加备注" maxlength="40" value="${escapeAttr(d.note)}" aria-label="备注" />
           <input class="input input--date" id="draftDate" type="date" value="${d.date}" aria-label="日期" />
         </div>
 
-        <div class="chips">
-          <button type="button" class="chip" data-date-offset="0">今天</button>
-          <button type="button" class="chip" data-date-offset="-1">昨天</button>
-          <button type="button" class="chip" data-date-offset="-2">前天</button>
-        </div>
+        <div class="chips">${shortcuts}</div>
       </section>
 
       <section class="card compose__pad">
@@ -1181,26 +1225,23 @@ function renderAdd() {
 
         <div class="savebar">
           <button type="button" class="btn btn--primary btn--block${canSave ? '' : ' is-blocked'}" id="saveEntry" ${state.saving ? 'disabled aria-busy="true"' : ''}>
-            <span class="btn__label">${d.direction === 'expense' ? '记下这笔支出' : '记下这笔收入'}</span>
+            <span class="btn__label">记下<span class="save-detail">这笔</span>${d.direction === 'expense' ? '支出' : '收入'}</span>
             <span class="btn__spinner" aria-hidden="true"></span>
           </button>
           <p class="savenote" id="saveNote">${note || saveHint()}</p>
         </div>
       </section>
     </div>
+    ${state.entries.length && !state.entriesLoading ? '<section class="recent">' + renderRecent() + '</section>' : ''}
   `;
 }
 
 /* 首页底部：本月最近几笔，没有就提示一句 */
 
 function renderRecent() {
-  const list = [...state.entries].sort((a, b) => (a.occurred_on < b.occurred_on ? 1 : -1)).slice(0, 5);
-  if (!list.length) {
-    return `<section class="section-title">这个月还没记账</section>
-      <p class="muted">按下上面的数字键记第一笔，月底就能看到钱去哪了。</p>`;
-  }
-  return `<div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px">
-      <h3 class="section-title" style="margin-bottom:10px">最近记的</h3>
+  const list = state.entries.slice(0, 3);
+  return `<div class="reportline">
+      <h3>最近记录</h3>
       <button type="button" class="btn btn--ghost btn--sm" data-jump="list">全部明细</button>
     </div>
     <div class="rows">
@@ -1288,16 +1329,16 @@ function renderList() {
       <div class="toolbar__row">
         <span class="searchbox">
           ${icon('search')}
-          <input id="searchInput" placeholder="搜金额、日期、备注或人" value="${escapeAttr(state.filters.keyword)}" />
+          <input id="searchInput" aria-label="搜索金额、日期、分类、备注或成员" placeholder="搜索金额、日期、备注…" value="${escapeAttr(state.filters.keyword)}" />
         </span>
-        <select class="select" id="filterMember">
+        <select class="select" id="filterMember" aria-label="成员">
           ${memberOptions
             .map((o) => `<option value="${o.value}" ${state.scope === o.value ? 'selected' : ''}>${o.label}</option>`)
             .join('')}
         </select>
       </div>
       <div class="toolbar__row">
-        <select class="select" id="filterDirection">
+        <select class="select" id="filterDirection" aria-label="收支类型">
           ${[
             ['all', '收支不限'],
             ['expense', '只看支出'],
@@ -1306,7 +1347,7 @@ function renderList() {
             .map(([v, l]) => `<option value="${v}" ${state.filters.direction === v ? 'selected' : ''}>${l}</option>`)
             .join('')}
         </select>
-        <select class="select" id="filterCategory">
+        <select class="select" id="filterCategory" aria-label="分类">
           ${catOptions
             .map((o) => `<option value="${o.value}" ${state.filters.category === o.value ? 'selected' : ''}>${o.label}</option>`)
             .join('')}
@@ -1386,40 +1427,49 @@ function groupRows(rows) {
 
 function renderStats() {
   const s = state.stats;
-  if (state.statsLoading && !s) return '<p class="loading">正在算这个月的账…</p>';
+  if (state.statsLoading && !s) return '<p class="loading">正在汇总收支…</p>';
   if (!s) return '<p class="loading">暂时拿不到统计数据</p>';
 
   const total = s.total || { expense: 0, income: 0, balance: 0 };
   const empty = !total.expense && !total.income;
 
   const bounds = rangeBounds(state.range);
-  const dayKeys = [];
-  for (let d = bounds.from; d <= bounds.to; d = shiftYmd(d, 1)) {
-    dayKeys.push(d);
-    if (dayKeys.length > 400) break;
+  // “全部”从第一笔记录起算，长区间按自然月或年汇总。
+  const daily = s.byDay || [];
+  const start = state.range.label === '全部' && daily.length ? daily[0].day : bounds.from;
+  const days = Math.round((Date.parse(bounds.to) - Date.parse(start)) / 86400000) + 1;
+  const unit = days > 1096 ? 'year' : days > 45 ? 'month' : 'day';
+  const keyFor = day => day.slice(0, { year:4, month:7, day:10 }[unit]);
+  const buckets = new Map();
+  for (let day = start; day <= bounds.to;) {
+    buckets.set(keyFor(day), 0);
+    if (unit === 'day') day = shiftYmd(day, 1);
+    else if (unit === 'month') day = shiftYmd(rangeBounds({ kind:'month', month:keyFor(day) }).to, 1);
+    else day = String(Number(keyFor(day)) + 1) + '-01-01';
   }
-  const byDay = new Map();
-  (s.byDay || []).forEach((d) => {
-    if (d.direction !== 'expense') return;
-    byDay.set(String(d.day).slice(0, 10), (byDay.get(String(d.day).slice(0, 10)) || 0) + d.cents);
+  daily.forEach(({day, direction, cents}) => {
+    const key = keyFor(day);
+    if (direction === 'expense') buckets.set(key, (buckets.get(key) || 0) + cents);
   });
-  const dayMax = Math.max(1, ...[...byDay.values()]);
-  const dayBars = dayKeys
-    .map((day) => {
-      const cents = byDay.get(day) || 0;
-      const h = cents ? Math.max(7, Math.round((cents / dayMax) * 100)) : 2;
-      return `<div class="spark__col" title="${mdCN(day)} ${fmtMoney(cents)}">
-      <div class="spark__bar ${cents === dayMax && cents ? 'is-peak' : ''}" style="height:${cents ? h : 2}%"></div>
-    </div>`;
-    })
-    .join('');
+  const peak = Math.max(1, ...buckets.values());
+  const dayBars = Array.from(buckets, ([key, cents]) => {
+    const label = unit === 'day' ? mdCN(key) : unit === 'month' ? fmtMonthCN(key) : key + ' 年';
+    const tip = escapeAttr(`${label} 支出 ${fmtMoney(cents)}`);
+    return `<button type="button" class="spark__col" data-trend-day="${key}" aria-label="${tip}，查看明细" title="${tip}">
+      <span class="spark__bar ${!cents ? 'is-empty' : cents === peak ? 'is-peak' : ''}" style="height:${cents / peak * 100}%"></span>
+    </button>`;
+  }).join('');
+  const axisLabel = d => unit === 'day' ? mdCN(d) : unit === 'month' ? d.slice(0,7) : d.slice(0,4) + ' 年';
+  const counts = dir => (s.byCategory || []).reduce((n,c) => n + (c.direction === dir ? c.n : 0),0);
 
   const cats = (s.byCategory || []).filter((c) => c.direction === 'expense').sort((a, b) => b.cents - a.cents);
-  const catMax = Math.max(1, ...cats.map((c) => c.cents));
+
   const catTotal = cats.reduce((acc, c) => acc + c.cents, 0) || 1;
 
   const members = new Map();
   (s.byMember || []).forEach((m) => {
+    const selected = state.scope === 'me' ? state.me.id : state.scope;
+    if (selected !== 'all' && String(m.id) !== String(selected)) return;
     const cur = members.get(String(m.id)) || { id: m.id, name: m.display_name, expense: 0, income: 0 };
     if (m.direction === 'expense') cur.expense += m.cents;
     else cur.income += m.cents;
@@ -1430,15 +1480,17 @@ function renderStats() {
   return `
     <div class="summary">
       <button type="button" class="summary__cell" data-jump="list">
-        <span class="summary__label">本月支出</span>
+        <span class="summary__label">${rangeNameCN()}支出</span>
         <span class="summary__value">${fmtMoney(total.expense)}</span>
+        <span class="summary__hint">${counts('expense')} 笔</span>
       </button>
       <button type="button" class="summary__cell" data-jump="list">
-        <span class="summary__label">本月收入</span>
+        <span class="summary__label">${rangeNameCN()}收入</span>
         <span class="summary__value summary__value--income">${fmtMoney(total.income)}</span>
+        <span class="summary__hint">${counts('income')} 笔</span>
       </button>
       <button type="button" class="summary__cell" data-jump="list">
-        <span class="summary__label">本月结余</span>
+        <span class="summary__label">${rangeNameCN()}结余</span>
         <span class="summary__value summary__value--muted">${fmtMoney(total.balance, { sign: true })}</span>
         <span class="summary__hint">收入 − 支出</span>
       </button>
@@ -1448,22 +1500,23 @@ function renderStats() {
       empty
         ? `<div class="empty" style="margin-top:16px">
             <span class="empty__icon">${icon('trend')}</span>
-            <b>这个月还没有数据</b>
+            <b>所选日期暂无记录</b>
             <span>记上几笔，这里就会长出趋势图。</span>
             <button type="button" class="btn btn--primary btn--sm" data-goto="add">记一笔</button>
           </div>`
         : `
-        <h3 class="section-title">每天花了多少</h3>
+        <h3 class="section-title">支出趋势 <small>${unit === 'day' ? '按日' : unit === 'month' ? '按月' : '按年'}</small></h3>
         <div class="sparkbox">
           <div class="spark">${dayBars}</div>
           <div class="spark__axis">
-            <span>${mdCN(dayKeys[0])}</span>
+            <span>${axisLabel(start)}</span>
             <span>${rangeNameCN()}累计 ${fmtMoney(total.expense)}</span>
-            <span>${mdCN(dayKeys[dayKeys.length - 1])}</span>
+            <span>${axisLabel(bounds.to)}</span>
           </div>
         </div>
 
-        <h3 class="section-title">钱花在哪了</h3>
+        <div class="breakdown"><section>
+        <h3 class="section-title">支出构成</h3>
         ${
           cats.length
             ? `<div class="bars">
@@ -1471,16 +1524,17 @@ function renderStats() {
                   .map(
                     (c) => `<div class="bar">
                       <span class="bar__name">${catIcon(c.name)}<span>${c.name}</span></span>
-                      <span class="bar__track"><span class="bar__fill" style="width:${Math.max(3, Math.round((c.cents / catMax) * 100))}%"></span></span>
+                      <span class="bar__track"><span class="bar__fill" style="width:${(c.cents / catTotal) * 100}%"></span></span>
                       <span class="bar__value">${fmtMoney(c.cents)} · ${Math.round((c.cents / catTotal) * 100)}%</span>
                     </div>`,
                   )
                   .join('')}
               </div>`
-            : '<p class="muted">这个月还没有支出。</p>'
+            : '<p class="muted">所选日期暂无支出。</p>'
         }
 
-        <h3 class="section-title">各花了多少</h3>
+        </section><section>
+        <h3 class="section-title">成员收支</h3>
         ${
           memberList.length
             ? `<div class="memlist">
@@ -1499,7 +1553,8 @@ function renderStats() {
               </div>`
             : ''
         }
-        <p class="trend-note">${rangeNameCN()}一共 ${memberList.length} 个人记了 ${state.entries.length} 笔账，平均每天 <b>${fmtMoney(Math.round(total.expense / Math.max(1, dayKeys.length)))}</b>。</p>
+        </section></div>
+        <p class="trend-note">${rangeNameCN()}共 ${memberList.length} 人记账，日均支出 <b>${fmtMoney(Math.round(total.expense / Math.max(1, days)))}</b>。</p>
       `
     }
   `;
@@ -1513,20 +1568,26 @@ function renderMe() {
   const isOwner = me.role === 'owner';
 
   return `
-    <div class="panel">
+    <div class="panel profile-panel">
       <div class="profile">
         ${avatarNode(me.avatar, name, 'profile__avatar')}
         <div style="flex:1;min-width:0">
           <div class="profile__name">${escapeAttr(name)}</div>
           <div class="profile__meta">@${escapeAttr(me.username || '')} · ${escapeAttr(me.householdName || '')}</div>
         </div>
-        <button type="button" class="btn btn--ghost btn--sm" data-edit-profile>改资料</button>
+        <button type="button" class="btn btn--ghost btn--sm" data-edit-profile>编辑资料</button>
       </div>
     </div>
 
     <div class="panel">
+      <div class="panel__title">外观</div>
+      <div class="appearance" role="group" aria-label="界面外观">
+        ${Object.entries(appearanceNames).map(([key,label]) => `<button type="button" data-appearance-choice="${key}" aria-pressed="${root.dataset.appearance === key}">${label}</button>`).join('')}
+      </div>
+    </div>
+    <div class="panel">
       <div class="panel__title">账本成员 <span class="muted">${state.members.length} 人</span></div>
-      <p class="panel__desc">同一个账本里的每个人都能看到全部账目，各自记自己的，随时合看。</p>
+      <p class="panel__desc">家庭成员可以查看这本账的所有记录。</p>
       <div class="memlist">
         ${state.members
           .map(
@@ -1545,7 +1606,7 @@ function renderMe() {
 
     <div class="panel">
       <div class="panel__title">看账范围</div>
-      <p class="panel__desc">「全家」是账本里所有人的账；「只看我」只显示你记的那些。这个选择同时作用于明细和统计。</p>
+      <p class="panel__desc">选择明细和统计中显示的成员范围。</p>
       <div class="scopechoice">
         <button type="button" class="scopeoption ${state.scope === 'all' ? 'is-active' : ''}" data-scope="all">
           全家<small>${state.members.length} 个人的账</small>
@@ -1557,7 +1618,7 @@ function renderMe() {
     </div>
 
     <div class="panel">
-      <div class="panel__title">把家人拉进来</div>
+      <div class="panel__title">邀请家人</div>
       <p class="panel__desc">${isOwner ? '生成一个邀请码，10 分钟内有效。' : '账本创建者可以生成邀请码；你也可以用别人的码加入另一本账。'}</p>
       <div class="invite-code" id="inviteCode" title="点击复制">${state.invite ? state.invite.code : ''}</div>
       ${
@@ -1571,7 +1632,7 @@ function renderMe() {
     </div>
 
     <div class="panel">
-      <div class="panel__title">我拿到了邀请码</div>
+      <div class="panel__title">加入家庭</div>
       <p class="panel__desc">输入对方给的 6 位码，就会加入对方那本账。</p>
       <div class="invite-row">
         <input class="input" id="joinCode" placeholder="6 位邀请码" maxlength="6" autocapitalize="characters" />
@@ -1639,6 +1700,27 @@ function downloadRows(){
   setTimeout(()=>URL.revokeObjectURL(a.href),30000);
 }
 function bindView() {
+  $$('[data-trend-day]').forEach(btn => btn.addEventListener('click', () => {
+    state.filters = { keyword:'', direction:'all', category:'all' };
+    state.scrollMap.set('list',0);
+    const key = btn.dataset.trendDay;
+    const bounds = rangeBounds(state.range);
+    if (key.length === 10) setRange({ kind:'day', day:key });
+    else {
+      const period = key.length === 7 ? rangeBounds({kind:'month',month:key}) :
+        { from:key + '-01-01', to:key + '-12-31' };
+      const from = period.from < bounds.from ? bounds.from : period.from;
+      const to = period.to > bounds.to ? bounds.to : period.to;
+      if (key.length === 7 && from === period.from && to === period.to) setRange({kind:'month',month:key});
+      else setRange({kind:'range',from,to,label:key.length === 4 ? key + ' 年' : fmtMonthCN(key)});
+    }
+    setView('list');
+  }));
+  const themes = $$('[data-appearance-choice]');
+  themes.forEach(btn => btn.addEventListener('click', () => {
+    setAppearance(btn.dataset.appearanceChoice);
+    themes.forEach(b => b.setAttribute('aria-pressed',String(b === btn)));
+  }));
   document.getElementById('downloadRows')?.addEventListener('click',downloadRows);
   const view = $('#view');
 
@@ -1771,6 +1853,7 @@ function bindView() {
   $$('[data-jump]', view).forEach((btn) => {
     btn.addEventListener('click', () => {
       const jump = btn.dataset.jump;
+      if (state.view !== 'list') state.filters = { keyword:'', direction:'all', category:'all' };
       if (jump === 'stats') setView('stats');
       else if (jump === 'expense' || jump === 'income') {
         state.filters.direction = jump;
@@ -1782,7 +1865,7 @@ function bindView() {
     btn.addEventListener('click', () => setView(btn.dataset.goto));
   });
   $$('[data-back="month"]', view).forEach((btn) => {
-    btn.addEventListener('click', () => setRange({ kind: 'month', month: todayYmd().slice(0, 7) }));
+    btn.addEventListener('click', () => setRange({ kind: 'month', month: (state.range.day || state.range.from || todayYmd()).slice(0, 7) }));
   });
 
   /* 我的 */
@@ -1813,8 +1896,7 @@ function repaintList() {
   const active = document.activeElement;
   const isSearch = active && active.id === 'searchInput';
   const caret = isSearch ? active.selectionStart : null;
-  view.innerHTML = renderList();
-  bindView();
+  render();
   if (isSearch) {
     const s = $('#searchInput');
     s.focus();
@@ -1875,7 +1957,7 @@ function syncSaveState() {
   const note = $('#saveNote');
   if (note) {
     note.textContent = !cents
-      ? '先按数字键输入金额'
+      ? '输入金额后即可保存'
       : !d.categoryId
         ? '选一个分类才能保存'
         : saveHint();
@@ -2635,7 +2717,8 @@ function openLeaveDialog() {
 /* ------------------------------------------------------------ 实体键盘 */
 
 document.addEventListener('keydown', (e) => {
-  if (!state.me || state.view !== 'add') return;
+  if (!state.me || state.view !== 'add' || !$('#modal').hidden || !$('#pop').hidden) return;
+  if (e.key === 'Enter' && e.target.closest('button') && !e.target.closest('.key')) return;
   const tag = (e.target.tagName || '').toLowerCase();
   const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
   if (e.metaKey || e.ctrlKey || e.altKey) return;
