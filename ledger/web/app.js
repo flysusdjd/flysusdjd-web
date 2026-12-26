@@ -139,24 +139,27 @@ async function deriveAuthHash(username, password) {
 
 /* -------------------------------------------------------------- 网络层 */
 
-const OUTBOX_KEY = 'outbox';
 
-const readOutbox = () => {
-  try {
-    return JSON.parse(localStorage.getItem(OUTBOX_KEY) || '[]');
-  } catch {
-    return [];
+const boxKey = () => state.me ? 'ledger:pending:'+state.me.id+':'+state.me.householdId : null;
+function readOutbox(key=boxKey()){
+  try { const items=JSON.parse(localStorage.getItem(key)||'[]'); return Array.isArray(items)?items:[] } catch { return [] }
+}
+function writeOutbox(items,key){
+  try { localStorage.setItem(key,JSON.stringify(items)); return true } catch { return false }
+}
+function syncNotice(){
+  const bar=document.getElementById('pendingNotice');
+  if(!bar)return;
+  const n=readOutbox().length, old=readOutbox('outbox').length;
+  bar.hidden=!n&&!old;
+  bar.textContent=old?'旧版有 '+old+' 笔待核对，无法确认所属账号，已保留在本机。':'';
+  if(n){
+    const retry=document.createElement('button');
+    retry.type='button'; retry.className='btn btn--ghost btn--sm';
+    retry.textContent=n+' 笔待同步 · 重试'; retry.onclick=flushOutbox;
+    bar.append(retry);
   }
-};
-
-const writeOutbox = (items) => {
-  try {
-    localStorage.setItem(OUTBOX_KEY, JSON.stringify(items));
-  } catch {
-    /* 空间满就算了 */
-  }
-};
-
+}
 const looksOffline = (err) =>
   err instanceof TypeError || /Failed to fetch|NetworkError|Load failed|network/i.test(String(err?.message || ''));
 
@@ -452,6 +455,10 @@ function syncAuthButton() {
 }
 
 function showAuth() {
+  state.me=null; entriesSeq++; statsSeq++;
+  state.entries=[]; state.bin=[]; state.stats=null; state.scope='all';
+  Object.assign(state.draft,{yuan:'',dec:null,note:'',categoryId:null,date:todayYmd()});
+  state.filters={keyword:'',direction:'all',category:'all'};
   closeModal();
   $('#appScreen').hidden = true;
   $('#authScreen').hidden = false;
@@ -1020,17 +1027,19 @@ $('#scopeToggle').addEventListener('click', () => {
 let entriesSeq = 0;
 async function loadEntries() {
   const seq = (entriesSeq += 1);
+  const rangeKey=String(queryFor());
+  if(state.loadedRange!==rangeKey){state.entries=[];state.rangeEcho=null}
   state.entriesLoading = true;
   state.listError = '';
   render();
   try {
     const data = await api('GET', `/api/entries?${queryFor()}`);
     if (seq !== entriesSeq) return;
-    state.entries = data.entries || [];
+    state.loadedRange=rangeKey; state.entries = data.entries || [];
     state.rangeEcho = data.range || null;
   } catch (err) {
     if (seq !== entriesSeq) return;
-    state.listError = looksOffline(err) ? '网络不通，显示的是上次的数据' : err.message;
+    state.listError = looksOffline(err) ? state.entries.length?'网络不通，显示上次读取的明细':'网络不通，暂时无法读取明细' : err.message;
   } finally {
     if (seq === entriesSeq) {
       state.entriesLoading = false;
@@ -1043,7 +1052,9 @@ async function loadEntries() {
 let statsSeq = 0;
 async function loadStats() {
   const seq = (statsSeq += 1);
+  state.stats=null;
   state.statsLoading = true;
+  if(state.view==='stats')render();
   try {
     const data = await api('GET', `/api/stats?${queryFor()}`);
     if (seq !== statsSeq) return;
@@ -1073,7 +1084,7 @@ function filteredEntries() {
     if (state.filters.category !== 'all' && String(e.category_id) !== String(state.filters.category)) return false;
     if (kw) {
       const hay = `${e.note || ''} ${e.category_name} ${e.author_name}`.toLowerCase();
-      if (!hay.includes(kw)) return false;
+      if (!hay.includes(kw) && !e.occurred_on.includes(kw) && (e.amount_cents/100).toFixed(2)!==Number(kw).toFixed(2)) return false;
     }
     return true;
   });
@@ -1092,7 +1103,8 @@ function render() {
   try {
     const html = state.view === 'add' ? renderAdd() : state.view === 'list' ? renderList() : state.view === 'stats' ? renderStats() : renderMe();
     view.classList.toggle('view--add', state.view === 'add');
-    view.innerHTML = html;
+    view.innerHTML = '<div id="pendingNotice" role="status" hidden></div>'+html;
+    syncNotice();
     bindView();
   } catch (err) {
     console.error('[render]', err);
@@ -1220,7 +1232,7 @@ function renderList() {
   const balance = income - expense;
 
   const isDay = state.range.kind === 'day';
-  const periodLabel = state.range.kind === 'month' ? '本月' : isDay ? '当日' : '区间';
+  const periodLabel = filterActive()?'筛选后':state.range.kind === 'month' ? Number(state.range.month.slice(5))+'月' : isDay ? '当日' : '区间';
   const dayHead = isDay
     ? `<div class="dayhead">
         <div class="dayhead__main">
@@ -1243,7 +1255,7 @@ function renderList() {
   ];
 
   const periodEmpty = !state.entriesLoading && !state.entries.length && !filterActive();
-  if (periodEmpty) {
+  if (periodEmpty && state.scope==="all" && !state.listError) {
     return `
       ${dayHead}
       ${state.listError ? `<p class="hint">${state.listError}</p>` : ''}
@@ -1252,6 +1264,7 @@ function renderList() {
 
   return `
     ${dayHead}
+    ${state.entries.length>=500?'<p class="limit">已达到 500 笔显示上限，以下合计和导出仅含已加载明细。请缩短日期范围。</p>':''}
     <div class="summary">
       <button type="button" class="summary__cell" data-jump="expense">
         <span class="summary__label">${periodLabel}支出</span>
@@ -1270,11 +1283,12 @@ function renderList() {
       </button>
     </div>
 
+    <div class="reportline"><b>当前明细 · ${rows.length} 笔</b><button type="button" class="btn btn--ghost btn--sm" id="downloadRows" ${!rows.length||state.entriesLoading||state.listError?'disabled':''}>导出 CSV</button></div>
     <div class="toolbar">
       <div class="toolbar__row">
         <span class="searchbox">
           ${icon('search')}
-          <input id="searchInput" placeholder="搜备注、分类或人" value="${escapeAttr(state.filters.keyword)}" />
+          <input id="searchInput" placeholder="搜金额、日期、备注或人" value="${escapeAttr(state.filters.keyword)}" />
         </span>
         <select class="select" id="filterMember">
           ${memberOptions
@@ -1611,7 +1625,21 @@ function renderMe() {
 
 /* ================================================================== 交互 */
 
+function downloadRows(){
+  const rows=filteredEntries().map(e=>[e.occurred_on,e.direction==='income'?'收入':'支出',(e.amount_cents/100).toFixed(2),e.category_name,e.author_name,e.note]);
+  const quote=value=>{
+    let t=String(value??'');
+    if(/^\s*[=+@-]/.test(t))t="'"+t;
+    return '"'+t.replaceAll('"','""')+'"';
+  };
+  const csv=[['日期','收支','金额（元）','分类','成员','备注'],...rows].map(r=>r.map(quote).join(',')).join('\r\n');
+  const a=document.createElement('a'),range=rangeBounds(state.range);
+  a.href=URL.createObjectURL(new Blob(['\uFEFF',csv],{type:'text/csv;charset=utf-8'}));
+  a.download='家庭明细_'+range.from+'_'+range.to+'.csv';a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+}
 function bindView() {
+  document.getElementById('downloadRows')?.addEventListener('click',downloadRows);
   const view = $('#view');
 
   /* 记一笔 */
@@ -1904,6 +1932,7 @@ async function saveDraft() {
     return;
   }
 
+  const owner=boxKey();
   state.saving = true;
   const btn = $('#saveEntry');
   if (btn) {
@@ -1956,9 +1985,10 @@ async function saveDraft() {
   } catch (err) {
     state.saving = false;
     if (looksOffline(err)) {
-      const queue = readOutbox();
-      queue.push(payload);
-      writeOutbox(queue);
+      if (!owner || !writeOutbox([...readOutbox(owner),payload],owner)) {
+        render(); toast('设备存储不可用，未保存，请保留输入并联网重试'); return;
+      }
+      if(owner!==boxKey()) return;
       state.draft.yuan = '';
       state.draft.dec = null;
       state.draft.note = '';
@@ -2006,28 +2036,23 @@ async function loadBin() {
 
 let flushing = false;
 async function flushOutbox() {
-  if (flushing) return;
-  const queue = readOutbox();
-  if (!queue.length) return;
-  flushing = true;
-  const rest = [];
-  let done = 0;
-  for (const item of queue) {
-    try {
-      await api('POST', '/api/entries', item);
-      done += 1;
-    } catch (err) {
-      if (err.status === 409) done += 1;
-      else rest.push(item);
+  const key=boxKey();
+  if (!key || flushing) return;
+  flushing=true;
+  let done=0;
+  try {
+    for(const item of readOutbox(key)){
+      if(key!==boxKey()) break;
+      try {
+        await api('POST','/api/entries',item);
+        if(!writeOutbox(readOutbox(key).filter(x=>x.clientUuid!==item.clientUuid),key)) break;
+        done++;
+      } catch(err) { if(looksOffline(err)||err.status===401) break; }
     }
-  }
-  writeOutbox(rest);
-  flushing = false;
-  if (done) {
-    toast(`离线攒的 ${done} 笔已同步`);
-    loadEntries();
-    loadStats();
-  }
+  } finally { flushing=false; syncNotice(); }
+  if(key!==boxKey())return;
+  if(done){toast('已同步 '+done+' 笔');loadEntries();loadStats()}
+  else if(readOutbox(key).length)toast('同步未完成，账目仍保存在本机');
 }
 
 window.addEventListener('online', flushOutbox);
