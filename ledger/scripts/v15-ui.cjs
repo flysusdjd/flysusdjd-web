@@ -5,7 +5,7 @@ process.env.V14_DB_PATH=':memory:';process.env.PORT=String(port);
 (async()=>{
  await import('../dev-server.mjs');
  const b=await chromium.launch({channel:'msedge',headless:true});
- const p=await b.newPage({viewport:{width:390,height:844},serviceWorkers:'block'});
+ const context=await b.newContext({viewport:{width:390,height:844},serviceWorkers:'block'});const p=await context.newPage();
  try{
  const errors=[];p.on('pageerror',e=>errors.push(String(e)));p.on('console',m=>{if(m.text().includes('[render]'))errors.push(m.text())});
  p.setDefaultTimeout(4500);
@@ -35,6 +35,16 @@ process.env.V14_DB_PATH=':memory:';process.env.PORT=String(port);
  await p.waitForFunction(()=>!Object.keys(localStorage).some(k=>k.startsWith('ledger:pending:')));
  await nav('home');await p.waitForFunction(()=>document.querySelector('.cover-amount')?.textContent.includes('85.00'));
  await click('#reviewMonth');await p.waitForSelector('#checkMonth');assert.match(await p.innerText('#modal'),/核对后有变化/);
+ await click('#modal [data-close]');
+ const other=await p.context().newPage();
+ await other.goto('http://127.0.0.1:'+port);
+ await other.waitForSelector('.cover');
+ await nav('me');await click('#newHousehold');await p.fill('#bookName','私人账本');await click('#createConfirm');
+ await p.waitForFunction(()=>document.querySelector('#sideHousehold').textContent==='私人账本');
+ await other.reload();await other.waitForSelector('.cover');
+ assert.equal(await other.innerText('#sideHousehold'),'我们的家');
+ assert.match(await other.textContent('.cover-amount'),/85\.00/);
+ await other.close();
  assert.deepEqual(errors,[]);console.log('UI passed');
  }catch(e){console.error((await p.innerText('body')).slice(-400));throw e}finally{await b.close()}
 })().then(()=>process.exit(0),e=>{console.error(e);process.exit(1)});

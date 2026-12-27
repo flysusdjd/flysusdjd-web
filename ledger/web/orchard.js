@@ -35,7 +35,7 @@ export function createOrchard({
       returnHome = state.view === 'home';
       if (!state.draft.yuan && !state.draft.note && state.draft.dec == null) {
         const m=monthOf(), today=todayStr();
-        state.draft.date = today;
+        if(!state.repeatDay)state.draft.date = today;
       }
     }
   }
@@ -84,7 +84,7 @@ export function createOrchard({
       <h3 class="panel__title">家庭预算</h3>
       <div class="pref-row"><div><b>${fmtMonthCN(m)}</b><p>${budgetError|| (budget===undefined?'正在读取…':budget===null?'还没有设置':fmt(budget))}</p></div>
       ${editable&&budget!==undefined?'<button type="button" class="btn btn--ghost btn--sm" data-orchard="budget">设置预算</button>':budgetError?'<button class="btn btn--ghost btn--sm" data-orchard="retry">重试</button>':''}</div>
-      <p class="panel__desc">${editable?'调整只对所选月份生效。':'家庭成员共用月预算，创建者可以调整。'}</p>
+      <p class="panel__desc">${editable?'调整只对所选月份生效。':'家庭成员共用月预算，管理员可以调整。'}</p>
       <h3 class="panel__title">打开账本时</h3><div class="appearance orchard-switch">
       ${['home','add'].map((v,i)=>`<button data-start="${v}" aria-pressed="${start===v}">${i?'直接记账':'查看总览'}</button>`).join('')}</div>
     </section>`;
@@ -161,7 +161,7 @@ export function createOrchard({
     </div>`;
   }
   function insight(){
-    if(!previous || state.offline || state.entriesLoading || state.listError || state.range.kind!=='month')return '';
+    if(!previous || state.stats?.offline || state.offline || state.entriesLoading || state.listError || state.range.kind!=='month')return '';
     const {data,prior,cutoff}=previous;
     if(!data.total?.expense || !state.entries.length)return '';
     const entries=state.confirmedEntries.filter(e=>!cutoff||+e.occurred_on.slice(-2)<=cutoff);
@@ -213,6 +213,8 @@ export function createOrchard({
       <div class="v15-row">${eligible?'<button class="btn btn--ghost btn--sm" id="reviewMonth">月度对账</button>':''}
       ${!hidden&&available&&has&&monthOf()===todayStr().slice(0,7)&&rest>0&&expense>=0?'<span>余下日均约 '+fmt(Math.floor(rest/(new Date(+monthOf().slice(0,4),+monthOf().slice(5),0).getDate()-Number(todayStr().slice(-2))+1)))+'</span>':''}
       ${!hidden&&has&&pct>=80?'<span>'+(pct===100?'预算刚好用完':pct>100?'已超支':'预算已用八成以上')+'</span>':''}</div>
+      ${state.welcome&&!rows.length&&state.members.length===1?'<section class="panel"><h3>从这里开始</h3><p class="hint">当前仅你一人。邀请家人后，他们可以查看本账本的全部历史。</p><div class="stack"><button class="btn btn--ghost" id="startPrivate">先自己记</button><button class="btn btn--ghost" id="startJoin">加入家庭</button><button class="btn btn--ghost" id="startNew">新建共享账本</button></div></section>':''}
+      ${pending&&!hidden?'<p class="hint">家庭已确认净支出 '+fmt(state.confirmedEntries.reduce((v,e)=>v+(e.direction==='expense'?e.amount_cents:0),0))+' · 本机有 '+rows.filter(e=>e.pending).length+' 笔待同步</p>':''}
       <div class="orchard-columns">
         <section><header class="orchard-heading"><h2>最近记录</h2><button type="button" data-jump="list">全部明细 ${arrow}</button></header>
         ${recent||`<div class="orchard-empty">${state.entriesLoading?'正在读取记录…':!available?'明细暂时不可用':`这段时间还没有记录。<button type="button" data-goto="add">记一笔 ${arrow}</button>`}</div>`}</section>

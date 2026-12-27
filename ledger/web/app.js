@@ -1,5 +1,5 @@
 /* 家庭记账本 · V15 橘园 */
-import { createOrchard } from './orchard.js?v=15';
+import { createOrchard } from './orchard.js?v=15.1';
 
 import { cellLabel, lunarLine, termOf, solarToLunar } from './lunar.js';
 
@@ -246,12 +246,21 @@ let onUnauthorized = () => {};
 
 function activeBook() {
   if (document.cookie.split('; ').includes('ledgerLocked=1')) return LOCKED;
-  try { return localStorage.getItem(ACTIVE_BOOK) || ''; } catch { return ''; }
+  try {
+    const current=localStorage.getItem(ACTIVE_BOOK)||'';
+    const tab=sessionStorage.getItem(ACTIVE_BOOK);
+    if(current===LOCKED)return LOCKED;
+    return tab && tab.split(':')[0]===current.split(':')[0]?tab:current;
+  }catch{return ''}
 }
 
 function rememberBook(value) {
   document.cookie = 'ledgerLocked=1; SameSite=Lax; Path=/; Max-Age=' + (value === LOCKED ? 31536000 : 0);
-  try { localStorage.setItem(ACTIVE_BOOK, value); } catch { /* 仍允许在线记账 */ }
+  try {
+    if(value&&value!==LOCKED)sessionStorage.setItem(ACTIVE_BOOK,value);
+    else sessionStorage.removeItem(ACTIVE_BOOK);
+    localStorage.setItem(ACTIVE_BOOK, value);
+  } catch { /* 仍允许在线记账 */ }
 }
 
 function cacheResponse(scope, path, data) {
@@ -565,7 +574,7 @@ function stashDraft(){
 }
 window.addEventListener('pagehide',stashDraft);
 function resetBook() {
-  state.visibleRows=50;state.incomeTrend=false;state.recentReceipts=[];
+  state.visibleRows=50;state.incomeTrend=false;state.recentReceipts=[];state.lastSave=null;state.welcome=false;state.origin=null;state.repeatDay=false;
   stashDraft();
   sessionEpoch++;
   changingBook = false;
@@ -664,6 +673,7 @@ $('#authForm').addEventListener('submit', async (e) => {
   try {
     const authHash = await deriveAuthHash(v.username, v.password);
     if (endingSession) await endingSession;
+    state.welcome=authMode.mode==='register';
     if (authMode.mode === 'register') {
       await api('POST', '/api/auth/register', {
         username: v.username,
@@ -718,6 +728,7 @@ async function boot() {
     }
     state.me = me.user;
     state.members = me.members || [];
+    state.historyAuthors=me.history||[];state.span=me.span;
     rememberBook(bookId());
     const [cats, books] = await Promise.all([
       api('GET', '/api/categories'),
@@ -752,7 +763,10 @@ async function boot() {
 
 // 共用浏览器中的其他标签页和后退缓存，也必须立即收起旧账本。
 window.addEventListener('storage', (event) => {
-  if (event.key === ACTIVE_BOOK && event.newValue !== bookId() && (state.me || event.newValue === LOCKED)) showAuth();
+  if(event.key===ACTIVE_BOOK&&(event.newValue===LOCKED||state.me&&event.newValue&&event.newValue.split(':')[0]!==state.me.id)){
+    try{sessionStorage.removeItem(ACTIVE_BOOK)}catch{}
+    showAuth();
+  }
   else if (state.me && (event.key === boxKey()||event.key?.startsWith(boxKey()+':'))) {loadEntries();loadStats();}
 });
 window.addEventListener('pagehide', (event) => {
@@ -796,12 +810,25 @@ function avatarNode(value, name, cls = 'avatar', id = '') {
   return `<span class="${cls}"${idAttr}>${label}</span>`;
 }
 
+let lastDay=todayStr();
+function checkDay(){
+  if(lastDay===todayStr())return;
+  const previous=lastDay;lastDay=todayStr();
+  if(!state.me||state.saving||state.view!=='add'||state.draft.date!==previous)return;
+  if(!draftWarning()){state.draft.date=lastDay;render()}
+  else toast('已过零点，仍记在 '+previous,{label:'改到今天',run:()=>{state.draft.date=todayStr();render()}});
+}
+setInterval(checkDay,30000);
 function syncVisible(){
+  checkDay();
   if(document.hidden||!navigator.onLine||!state.me||state.saving||flushing||changingBook||!$('#modal').hidden||!['home','stats'].includes(state.view))return;
   if(readOutbox().some(p=>!p.rejected))flushOutbox();
   else {loadEntries();loadStats()}
 }
 document.addEventListener('visibilitychange',syncVisible);
+setInterval(()=>{
+  if(state.members.length>1&&!state.entriesLoading&&!state.statsLoading)syncVisible();
+},60000);
 function paintShell() {
   const name = state.me?.displayName || state.me?.username || '—';
   $('#sideHousehold').textContent = state.me?.householdName || '家庭记账本';
@@ -814,6 +841,10 @@ function paintShell() {
   paintScope();
 }
 
+function authors(){
+  const list=[...state.members,...(state.historyAuthors||[]).map(m=>({...m,display_name:m.display_name+'（已退出）'}))];
+  return list.map(m=>({...m,display_name:m.display_name+(list.filter(k=>k.display_name===m.display_name).length>1?' · '+m.id.slice(-5):'')}));
+}
 function paintScope() {
   const btn = $('#scopeToggle');
   btn.dataset.scope = state.scope;
@@ -822,12 +853,13 @@ function paintScope() {
       ? '全家'
       : state.scope === 'me'
         ? '只看我'
-        : state.members.find((m) => String(m.id) === String(state.scope))?.display_name || '历史记账人';
+        : authors().find((m) => String(m.id) === String(state.scope))?.display_name || '历史记账人';
 }
 
 /* ================================================================== 导航 */
 
 function setView(name, { silent = false } = {}) {
+  if(name!=='list'&&name!=='add')state.origin=null;
   if(state.view==='add'&&name!=='add')stashDraft();
   if (!silent && name !== state.view) state.scrollMap.set(state.view, window.scrollY);
   orchard.navigation(name);
@@ -852,6 +884,13 @@ function setView(name, { silent = false } = {}) {
 }
 
 $$('.nav__item').forEach((btn) => btn.addEventListener('click', () => setView(btn.dataset.view)));
+const switcher=$('#sideHousehold');
+switcher.setAttribute('role','button');switcher.tabIndex=0;switcher.title='切换账本';
+switcher.onclick=()=>{
+  openModal('<h2 class="modal__title">切换账本</h2>'+state.households.filter(h=>!archivedBooks().includes(h.id)||h.id===state.me.householdId).map(h=>'<button class="btn btn--ghost btn--block" data-book-id="'+escapeAttr(h.id)+'">'+escapeAttr(h.name)+' · '+(h.id===state.me.householdId?'当前账本':h.memberCount+' 人')+'</button>').join('')+'<button class="btn btn--primary" data-close>取消</button>');
+  document.querySelectorAll('[data-book-id]').forEach(b=>b.onclick=()=>{closeModal();if(b.dataset.bookId!==state.me.householdId)switchBook(b.dataset.bookId)});
+};
+switcher.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();switcher.click()}};
 $('#sideUser').addEventListener('click', () => setView('me'));
 
 /* ============================================================ 日期范围 */
@@ -972,7 +1011,7 @@ function presetRange(key) {
   if (key === 'last7') return { kind: 'range', from: shiftYmd(today, -6), to: today, label: '近 7 天' };
   if (key === 'last30') return { kind: 'range', from: shiftYmd(today, -29), to: today, label: '近 30 天' };
   if (key === 'thisYear') return { kind: 'range', from: `${y}-01-01`, to: today, label: '今年' };
-  if (key === 'all') return { kind: 'range', from: '2000-01-01', to: today, label: '全部' };
+  if (key === 'all') return { kind: 'range', from: state.span?.start && state.span.start<'2000-01-01'?state.span.start:'2000-01-01', to: state.span?.end>today?state.span.end:today, label: '全部' };
   return { kind: 'month', month: `${y}-${pad2(m)}` };
 }
 
@@ -1271,6 +1310,36 @@ function isIncomplete(data) {
     (data.total != null && data.total !== data.entries.length);
 }
 
+async function readLedgerPages(rangeKey,seq){
+  const full='/api/entries?'+rangeKey+'&all=1';
+  const scope=bookId();
+  const limit=500;
+  if(!navigator.onLine)return api('GET',full);
+  let snapshot;
+  const entries=[];
+  for(let page=0;;page++){
+    if(seq!==entriesSeq||scope!==bookId())throw Error('范围已改变');
+    let data;
+    try{
+      data=await api('GET','/api/entries?'+rangeKey+'&paged=1&limit='+limit+'&offset='+entries.length,undefined,{networkOnly:true});
+    }catch(err){
+      if(looksOffline(err)&&seq===entriesSeq)return api('GET',full);
+      throw err;
+    }
+    if(seq!==entriesSeq||scope!==bookId())throw Error('范围已改变');
+    if(!data.snapshot)return api('GET',full);
+    if(page===0)snapshot=data.snapshot;
+    else if(snapshot!==data.snapshot)throw Error('读取期间账目已更新，请重新核对');
+    entries.push(...data.entries);
+    if(entries.length===data.total){
+      const result={...data,entries,complete:true};
+      cacheResponse(scope,full,result);
+      return result;
+    }
+    if(!data.entries.length||entries.length>data.total)throw Error('明细未取全，请重试');
+  }
+}
+
 let entriesSeq = 0;
 async function loadEntries() {
   if (!state.me) return;
@@ -1283,7 +1352,7 @@ async function loadEntries() {
   state.listError = '';
   render();
   try {
-    const data = await api('GET', `/api/entries?${rangeKey}&all=1`);
+    const data = await readLedgerPages(rangeKey,seq);
     if (seq !== entriesSeq) return;
     state.loadedRange=rangeKey;
     state.confirmedEntries = data.entries || [];
@@ -1443,12 +1512,14 @@ function renderAdd() {
         </div>
 
         <div class="detail-label">备注与日期</div>
+        ${state.range.kind!=='day'&&(rangeBounds(state.range).to<todayStr()||state.range.kind==='range')?'<button type="button" class="chip" id="supplementRange">在所选范围补记</button>':''}
         <div class="compose__meta">
           <input class="input" id="draftNote" placeholder="添加备注" value="${escapeAttr(d.note)}" aria-label="备注" />
-          <input class="input input--date" id="draftDate" type="date" value="${d.date}" aria-label="日期" />
+          <input class="input input--date" id="draftDate" type="date" max="${todayStr()}" value="${escapeAttr(d.date)}" aria-label="日期" />
         </div>
 
         <div class="chips">${shortcuts}</div>
+        <label class="hint"><input type="checkbox" id="stayDay" ${state.repeatDay?'checked':''}> 继续记这天</label>
       </section>
 
       <section class="card compose__pad">
@@ -1504,13 +1575,15 @@ function escapeAttr(v) {
 
 function renderList() {
   const rows = filteredEntries();
+  state.dayTotals=new Map();
+  for(const e of rows){const sums=state.dayTotals.get(e.occurred_on)||{expense:0,income:0};sums[e.direction]+=e.amount_cents;state.dayTotals.set(e.occurred_on,sums)}
   const expense = sumOf(rows, 'expense');
   const income = sumOf(rows, 'income');
   const balance = income - expense;
 
   const isDay = state.range.kind === 'day';
   const periodLabel = filterActive()?'筛选后':state.range.kind === 'month' ? Number(state.range.month.slice(5))+'月' : isDay ? '当日' : '区间';
-  const dayHead = isDay
+  const dayHead = (state.origin?'<button class="btn btn--ghost btn--sm" id="returnToStats">返回原统计</button>':'')+(isDay
     ? `<div class="dayhead">
         <div class="dayhead__main">
           <b>${mdCN(state.range.day)}</b>
@@ -1519,13 +1592,13 @@ function renderList() {
         </div>
         <button type="button" class="btn btn--ghost btn--sm" data-supplement>补记这天</button><button class="btn btn--ghost btn--sm" data-back="month">回到整月</button>
       </div>`
-    : '';
+    : '');
 
   const memberOptions = [
     { value: 'all', label: '全家' },
     { value: 'me', label: '只看我' },
-    ...state.members.map((m) => ({ value: String(m.id), label: m.display_name })),
-    ...(scopedMemberId()&&!state.members.some(m=>String(m.id)===String(state.scope))?[{value:state.scope,label:'历史记账人'}]:[]),
+    ...authors().map((m) => ({ value: String(m.id), label: m.display_name })),
+    ...(scopedMemberId()&&!authors().some(m=>String(m.id)===String(state.scope))?[{value:state.scope,label:'历史记账人'}]:[]),
   ];
   const catOptions = [
     { value: 'all', label: '全部分类' },
@@ -1632,8 +1705,9 @@ function groupRows(rows) {
   return days
     .map((day) => {
       const list = groups.get(day);
-      const exp = sumOf(list, 'expense');
-      const inc = sumOf(list, 'income');
+      const group=state.dayTotals?.get(day);
+      const exp = group?.expense??sumOf(list,'expense');
+      const inc = group?.income??sumOf(list,'income');
       const parts = [];
       if (exp) parts.push(`支出 ${fmtMoney(exp)}`);
       if (inc) parts.push(`收入 ${fmtMoney(inc)}`);
@@ -2046,6 +2120,7 @@ async function downloadRows() {
     const snapshot = filteredEntries(data.entries, filters);
     summary.textContent = '已确认 ' + snapshot.length + ' 笔 · 支出 ' + fmtMoney(sumOf(snapshot, 'expense')) +
       ' · 收入 ' + fmtMoney(sumOf(snapshot, 'income'));
+    if(snapshot.some(e=>e.source_id))summary.textContent+=' · 含退款 '+fmtMoney(-snapshot.filter(e=>e.source_id).reduce((s,e)=>s+e.amount_cents,0))+'，支出按净额，附原单编号';
     confirm.disabled = !snapshot.length;
     confirm.onclick = () => {
       if (epoch !== sessionEpoch) return;
@@ -2071,7 +2146,31 @@ function saveCsv(entries, range) {
   a.download='家庭明细_'+range.from+'_'+range.to+'.csv';a.click();
   setTimeout(()=>URL.revokeObjectURL(a.href),30000);
 }
+document.getElementById('view').addEventListener('click',event=>{
+  if(state.view==='stats'&&event.target.closest('[data-author],[data-jump],[data-trend-day],[data-spending]')){
+    state.origin={range:{...state.range},scope:state.scope,filters:{...state.filters},y:window.scrollY};
+  }
+},true);
 function bindView() {
+  if($('#supplementRange'))$('#supplementRange').onclick=()=>{
+    const range=rangeBounds(state.range);
+    const max=range.to>todayStr()?todayStr():range.to;
+    openModal('<div class="modal__title">选择补记日期</div><input type="date" class="input" min="'+range.from+'" max="'+max+'" id="supplementDate"><button class="btn btn--primary" id="applyDate">使用这天</button><button class="btn btn--ghost" data-close>取消</button>');
+    $('#applyDate').onclick=()=>{
+      const input=$('#supplementDate');
+      if(!input.value||!input.reportValidity())return;
+      state.draft.date=input.value;stashDraft();closeModal();render();
+    }
+  };
+  if($('#stayDay'))$('#stayDay').onchange=e=>state.repeatDay=e.target.checked;
+  if($('#startPrivate'))$('#startPrivate').onclick=()=>setView('add');
+  if($('#startJoin'))$('#startJoin').onclick=()=>{setView('me');$('#joinCode')?.focus()};
+  if($('#startNew'))$('#startNew').onclick=createBook;
+  if($('#returnToStats'))$('#returnToStats').onclick=()=>{
+    const origin=state.origin;
+    state.origin=null;state.filters=origin.filters;state.scope=origin.scope;setRange(origin.range);setView('stats');
+    window.scrollTo(0,origin.y);
+  };
   if($('#archiveBooks'))$('#archiveBooks').onclick=()=>{
     const ids=archivedBooks();
     const books=state.households.filter(h=>ids.includes(h.id)||(h.id!==state.me.householdId&&h.memberCount===1&&h.role==='owner'&&!readOutbox('ledger:pending:'+state.me.id+':'+h.id).length));
@@ -2168,13 +2267,13 @@ function bindView() {
   const noteInput = $('#draftNote', view);
   if (noteInput) {
     noteInput.addEventListener('input', () => {
-      state.draft.note = noteInput.value;
+      state.draft.note = noteInput.value;stashDraft();
     });
   }
   const dateInput = $('#draftDate', view);
   if (dateInput) {
     dateInput.addEventListener('change', () => {
-      state.draft.date = dateInput.value || todayStr();
+      state.draft.date = dateInput.value;stashDraft();
       render();
     });
   }
@@ -2370,6 +2469,7 @@ function clearDraftAmount() {
 
 /** 保存按钮与提示行（不置灰，只标 blocked，点了会说原因） */
 function syncSaveState() {
+  stashDraft();
   const d = state.draft;
   const cents = draftCents();
   const note = $('#saveNote');
@@ -2462,6 +2562,9 @@ async function saveDraft({ retryOriginal = false } = {}) {
   if (!retryOriginal && state.retrySave && draft !== JSON.stringify(d)) {
     return markSaveError('上次保存未收到回执，请先点上方的重试按钮。');
   }
+  if(!state.retrySave&&state.lastSave&&Date.now()-state.lastSave.at<120000&&
+     state.lastSave.signature===JSON.stringify({...payload,clientUuid:null})&&
+     !confirm('两分钟内已记录相同内容，确实是另一笔吗？'))return;
   state.saving = true;
   const btn = $('#saveEntry');
   if (btn) {
@@ -2494,10 +2597,11 @@ async function saveDraft({ retryOriginal = false } = {}) {
       return;
     }
   }
+  state.lastSave={signature:JSON.stringify({...payload,clientUuid:null}),at:Date.now()};
   state.retrySave = null;
   state.saving = false;
   if (draft === JSON.stringify(state.draft)) {
-    Object.assign(state.draft, { yuan: '', dec: null, note: '',date:todayStr() });
+    Object.assign(state.draft, { yuan: '', dec: null, note: '',date:state.repeatDay?payload.occurredOn:todayStr() });
     stashDraft();afterOrchardSave(payload);
   }
   if (!entry) {
@@ -2665,7 +2769,13 @@ async function showRefund(id){
       if(busy||epoch!==sessionEpoch)return;
       const hint=$('#refundHint'),v=$('#refundAmount')?.value.trim();
       if(!row&&!/^\d+(\.\d{1,2})?$/.test(v))return hint.textContent='请核对金额';
-      const cents=row?.cents??Math.round(Number(v)*100);
+      let cents=row?.cents??Math.round(Number(v)*100);
+      if(row&&status==='paid'){
+        const part=prompt('本次到账金额，剩余部分继续等待',(row.cents/100).toFixed(2));
+        if(part===null)return;
+        if(!/^\d+(\.\d{1,2})?$/.test(part)||Math.round(Number(part)*100)>row.cents)return hint.textContent='本次到账不能超过待退金额';
+        cents=Math.round(Number(part)*100);
+      }
       const day=status==='cancelled'?row.day:$('#refundDate').value;
       if(day<(row?.day||parent.occurred_on)||day>todayStr())return hint.textContent='日期请选在原记录与今天之间';
       if(!cents||(!row&&cents>left))return hint.textContent='金额超过可退额度或为零';
@@ -3052,6 +3162,7 @@ async function refreshBooks(ev) {
     }
     state.me = me.user;
     state.members = me.members;
+    state.historyAuthors=me.history||[];state.span=me.span;
     state.households = books.households;
     cacheResponse(bookId(), '/api/me', me);
     cacheResponse(bookId(), '/api/households', books);
@@ -3069,7 +3180,7 @@ async function revokeInvite(ev) {
   const btn = ev.currentTarget;
   btn.disabled = true;
   try {
-    await api('POST', '/api/household/revoke', {});
+    await api('POST', '/api/household/revoke', {code:state.invite?.code});
     clearInterval(state.inviteTimer);
     state.invite = null;
     render();

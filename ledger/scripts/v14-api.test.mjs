@@ -252,6 +252,10 @@ test('08　501 笔完整快照、分页、金额与分类筛选，后续提交�
   const query = april + '&member=me&direction=expense&minCents=200&maxCents=200&categoryId=' + category;
   await b.api('GET', '/entries?all=1&from=2026-02-30&to=2026-04-30', undefined, 400);
   await b.api('GET', '/entries?all=1&from=2026-04-01', undefined, 400);
+  const slice=await b.api('GET',query+'&paged=1&limit=50');
+  assert.equal(slice.total,501);
+  assert.equal(slice.entries.length,50);
+  assert.equal((await b.api('GET',query+'&paged=1&limit=50&offset=50')).snapshot,slice.snapshot);
   const firstPage = await b.api('GET', query);
   const nextPage = await b.api('GET', query + '&offset=500');
   assert.equal(firstPage.entries.length, 500);
@@ -259,6 +263,7 @@ test('08　501 笔完整快照、分页、金额与分类筛选，后续提交�
   const first = await b.api('GET', query + '&all=1');
   await add(b.api, category, 200);
   const second = await b.api('GET', query + '&all=1');
+  assert.notEqual((await b.api('GET',query+'&paged=1&limit=50')).snapshot,slice.snapshot);
   assert.deepEqual(first.entries, [...firstPage.entries, ...nextPage.entries]);
   for (const [snapshot, count] of [[first, 501], [second, 502]]) {
     assert.ok(snapshot.complete);
@@ -350,4 +355,34 @@ test('V15 跨月退款、预留额度、旧端和对账版本',async t=>{
   assert.equal((await a.api('GET',check)).checks[0].revision,current.revision);
   await a.api('POST',path,{...item,status:'cancelled',version:2,reason:'更正'});
   assert.equal((await a.api('GET',check)).paid,0);
+});
+
+test('V15 退款部分到账保留余款，旧版本不得重复拆分',async t=>{
+  const {a}=await shared(t);
+  const {entry}=await add(a.api,a.category('交通'),30000);
+  const path='/refunds/'+entry.id;
+  const row={id:crypto.randomUUID(),status:'pending',cents:10000,day:'2026-04-20',reason:''};
+  await a.api('POST',path,row);
+  const part={...row,status:'paid',cents:6000,day:'2026-05-01',version:1,reason:'部分到账'};
+  await a.api('POST',path,part);
+  await a.api('POST',path,part,409);
+  const {rows}=await a.api('GET',path);
+  assert.equal(rows.length,2);
+  assert.equal(rows.find(r=>r.status==='pending').cents,4000);
+  const m=await a.api('GET','/reconcile?month=2026-05');
+  assert.equal(m.paid,6000);
+  assert.equal(m.pending[0].cents,4000);
+});
+test('V15 指定设备账本、历史作者与邀请码撤销',async t=>{
+  const {a,b}=await shared(t);
+  const h=a.user.householdId;
+  const headers={'X-Ledger-Book':b.user.householdId,'X-Household-Id':b.user.householdId};
+  assert.equal((await b.api('GET','/me',undefined,200,headers)).user.householdId,b.user.householdId);
+  await add(b.api,a.category('买菜'),7000);
+  assert.equal((await b.api('GET',april,undefined,200,headers)).entries.length,0);
+  await b.api('POST','/household/leave',{householdId:h,confirm:true});
+  assert.equal((await a.api('GET','/me')).history[0].id,b.user.id);
+  const invite=await a.api('POST','/household/invite');
+  await a.api('POST','/household/revoke',{code:'invalid'},409);
+  await a.api('POST','/household/revoke',{code:invite.code});
 });

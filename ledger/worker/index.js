@@ -221,7 +221,10 @@ async function me(request, env, user) {
   )
     .bind(user.householdId)
     .all();
-  return ok({ user: { ...user, avatar: self?.avatar ?? null }, members: members.results ?? [] });
+  const history=await env.DB.prepare(`SELECT DISTINCT u.id,u.display_name FROM entries e JOIN users u ON u.id=e.created_by
+    WHERE e.household_id=? AND NOT EXISTS(SELECT 1 FROM household_members m WHERE m.household_id=e.household_id AND m.user_id=u.id)`).bind(user.householdId).all();
+  const span=await env.DB.prepare('SELECT min(occurred_on) AS start,max(occurred_on) AS end FROM ledger_rows WHERE household_id=? AND deleted_at IS NULL').bind(user.householdId).first();
+  return ok({ user: { ...user, avatar: self?.avatar ?? null }, members: members.results ?? [],history:history.results,span });
 }
 
 /* ------------------------------------------------------------ 改资料 */
@@ -375,6 +378,15 @@ async function listEntries(request, env, user) {
     sql += ' LIMIT ? OFFSET ?';
     params.push(clampInt(p.get('limit'), 1, 500, 500), clampInt(p.get('offset'), 0, 2147483647, 0));
   }
+  if(!complete&&p.get('paged')==='1'){
+    const [part,count,stamp]=await env.DB.batch([
+      env.DB.prepare(sql).bind(...params),
+      env.DB.prepare('SELECT COUNT(*) AS n FROM ('+sql.split(' ORDER BY e.occurred_on')[0]+')').bind(...params.slice(0,-2)),
+      env.DB.prepare(`SELECT (SELECT max(l.id) FROM entry_log l JOIN entries e ON e.id=l.entry_id WHERE e.household_id=?) AS last_entry,
+        (SELECT max(id) FROM household_log WHERE household_id=?) AS last_event`).bind(user.householdId,user.householdId)
+    ]);
+    return ok({entries:part.results,range:r.range,scope,complete:false,total:count.results[0].n,snapshot:await sha256Hex(JSON.stringify(stamp.results[0]))});
+  }
   const rows = await env.DB.prepare(sql).bind(...params).all();
   const entries = rows.results ?? [];
   return ok({ entries, range: r.range, month: r.range.month, scope, complete,
@@ -394,7 +406,8 @@ async function createEntry(request, env, user) {
   if (!isDate(occurredOn)) return bad('日期不对');
   if (!['income', 'expense'].includes(direction)) return bad('收支方向不对');
   if (typeof categoryId !== 'string') return bad('请选择分类');
-  const note = String(body.note || '').slice(0, 120);
+  if(String(body.note||'').length>120)return bad('备注超过 120 字');
+  const note = String(body.note || '');
   const clientUuid = body.clientUuid ?? uid();
   if (typeof clientUuid !== 'string' || !clientUuid.trim() || clientUuid.length > 64) return bad('记录编号不对');
   const existing=await env.DB.prepare(ENTRY_SQL+' AND e.client_uuid = ?').bind(user.householdId,clientUuid).first();
@@ -676,15 +689,16 @@ function inviteCode() {
   return [...bytes].map((b) => alphabet[b % alphabet.length]).join('');
 }
 
-async function updateInvite(env, user, revoke = false) {
+async function updateInvite(env, user, revoke = false, request) {
   if (user.role !== 'owner') return ownerOnly();
+  const old=revoke?(await request.json().catch(()=>null))?.code:null;
   const code = revoke ? null : inviteCode();
   const expires = revoke ? null : now() + 600;
   const [write] = await env.DB.batch([
     env.DB.prepare(
       `UPDATE households SET invite_code = ?, invite_expires_at = ?
-        WHERE id = ? AND ${OWNER_SQL} AND NOT EXISTS (SELECT 1 FROM households WHERE invite_code = ?)`,
-    ).bind(code, expires, user.householdId, user.householdId, user.id, code),
+        WHERE id = ? AND ${OWNER_SQL} AND NOT EXISTS (SELECT 1 FROM households WHERE invite_code = ?) AND (? IS NULL OR invite_code=?)`,
+    ).bind(code, expires, user.householdId, user.householdId, user.id, code,old??null,old??null),
     householdLog(env, user, revoke ? 'revoke' : 'invite'),
   ]);
   if (!write.meta.changes) return fail(409, 'invite_conflict', '无法更新邀请码，请刷新后重试');
@@ -808,7 +822,20 @@ async function refunds(request,env,user,id){
   const write=b.version?
     query("UPDATE refunds SET cents=?,day=?,status=?,actor=?,changed=?,version=version+1 WHERE id=? AND entry_id=? AND version=? AND status<>'cancelled' AND "+condition,b.cents,b.day,b.status,u,now(),b.id,id,b.version,...args):
     query("INSERT OR IGNORE INTO refunds(id,entry_id,cents,day,status,actor,changed) SELECT ?,?,?,?,?,?,? WHERE "+condition,b.id,id,b.cents,b.day,b.status,u,now(),...args);
-  const [res]=await env.DB.batch([write,householdLog(env,user,'refund',{entry:id,refund:b.id,status:b.status,cents:b.cents,day:b.day,reason:b.reason})]);
+  const steps=[write];
+  if(b.version){
+    const prior=await query('SELECT * FROM refunds WHERE id=? AND entry_id=? AND version=?',b.id,id,b.version).first();
+    if(!prior)return fail(409,'refund_changed','退款已变化，请核对原单');
+    if(b.status==='paid'&&prior.status==='pending'){
+      if(b.cents>prior.cents||b.day<prior.day)return bad('核对待到账额度和时间');
+      if(b.cents<prior.cents){
+        steps.push(query("INSERT INTO refunds(id,entry_id,cents,day,status,actor,changed) SELECT ?,?,?,?,'pending',?,? WHERE changes()=1",
+          uid(),id,prior.cents-b.cents,prior.day,u,now()));
+      }
+    }else if(b.status!=='cancelled'||b.cents!==prior.cents||b.day!==prior.day)return bad('更正前请先撤销原记录');
+  }
+  steps.push(householdLog(env,user,'refund',{entry:id,refund:b.id,status:b.status,cents:b.cents,day:b.day,reason:b.reason}));
+  const [res]=await env.DB.batch(steps);
   return res.meta.changes?ok({ok:true}):fail(409,'refund_changed','可退金额不足或状态已变化，请刷新原单');
 }
 async function reconcile(request,env,user,month){
@@ -818,7 +845,7 @@ async function reconcile(request,env,user,month){
   const [rows,checks,wait,limit]=await env.DB.batch([
     stmt(`SELECT id,direction,amount_cents,updated_at,occurred_on,category_id,note,created_by FROM ledger_rows WHERE household_id=? AND deleted_at IS NULL AND occurred_on LIKE ? ORDER BY id`,h,month+'-%'),
     stmt('SELECT * FROM month_checks WHERE household_id=? AND month=?',h,month),
-    stmt("SELECT r.entry_id,r.cents FROM refunds r JOIN entries e ON e.id=r.entry_id WHERE e.household_id=? AND r.status='pending' AND r.day<=?",h,month+'-31'),
+    stmt("SELECT r.entry_id,r.cents FROM refunds r JOIN entries e ON e.id=r.entry_id WHERE e.household_id=? AND r.status='pending' AND r.day<=? ORDER BY r.id",h,month+'-31'),
     stmt('SELECT amount_cents FROM monthly_budgets WHERE household_id=? AND month=?',h,month)
   ]);
   const budget=limit.results[0]?.amount_cents??null;
@@ -959,7 +986,7 @@ export default {
       if (pathname === '/api/households' && method === 'POST') return await createHousehold(request, env, user);
       if (pathname === '/api/households/switch' && method === 'POST') return await switchHousehold(request, env, user);
       if (pathname === '/api/household/invite' && method === 'POST') return await updateInvite(env, user);
-      if (pathname === '/api/household/revoke' && method === 'POST') return await updateInvite(env, user, true);
+      if (pathname === '/api/household/revoke' && method === 'POST') return await updateInvite(env, user, true, request);
       if (pathname === '/api/household/preview' && method === 'POST') return await joinHousehold(request, env, user, true);
       if (pathname === '/api/household/join' && method === 'POST') return await joinHousehold(request, env, user);
       if (pathname === '/api/household/leave' && ['GET', 'POST'].includes(method)) return await leaveHousehold(request, env, user);
