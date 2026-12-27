@@ -9,18 +9,18 @@
  * 改了前端资源记得把 VERSION 加一，否则旧缓存会一直喂老文件。
  */
 
-const VERSION = 'v14';
+const VERSION = 'v15';
 const SHELL_CACHE = `ledger-shell-${VERSION}`;
 
 const SHELL = [
   '/',
   '/index.html',
-  '/styles.css?v=14',
+  '/styles.css?v=15',
   '/art/orchard.webp',
-  '/orchard.css?v=14',
-  '/orchard.js?v=14',
+  '/orchard.css?v=15',
+  '/orchard.js?v=15',
   '/icons/orchard.svg',
-  '/app.js?v=14',
+  '/app.js?v=15',
   '/lunar.js',
   '/manifest.webmanifest',
   '/icons/orchard-192.png',

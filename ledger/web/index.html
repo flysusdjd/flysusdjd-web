@@ -21,8 +21,8 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="记账本" />
-    <link rel="stylesheet" href="/styles.css?v=14" />
-    <link rel="stylesheet" href="/orchard.css?v=14" />
+    <link rel="stylesheet" href="/styles.css?v=15" />
+    <link rel="stylesheet" href="/orchard.css?v=15" />
   </head>
   <body>
     <!-- ============================================================ 登录 -->
@@ -102,6 +102,7 @@
                 <span class="field__hint" id="passwordHint">至少 8 位，建议字母加数字</span>
               </label>
 
+              <label class="hint"><input type="checkbox" id="sharedDevice"> 共用设备（不保存离线账目）</label>
               <p class="authform__error" id="authError" role="alert" hidden></p>
 
               <button type="submit" id="authSubmit" class="btn btn--primary btn--block" disabled>
@@ -205,7 +206,7 @@
     <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
     <div id="modal" class="modal" hidden></div>
 
-    <script src="/app.js?v=14" type="module"></script>
+    <script src="/app.js?v=15" type="module"></script>
   </body>
 </html>
 

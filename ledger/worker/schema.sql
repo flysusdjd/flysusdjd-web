@@ -102,3 +102,31 @@ CREATE TABLE IF NOT EXISTS household_log (
   created_at   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_household_log ON household_log(household_id, id);
+
+CREATE TABLE IF NOT EXISTS handovers(
+  household_id TEXT PRIMARY KEY REFERENCES households(id) ON DELETE CASCADE,
+  sender TEXT NOT NULL, recipient TEXT NOT NULL, expires INTEGER NOT NULL,
+  FOREIGN KEY(household_id,sender) REFERENCES household_members(household_id,user_id) ON DELETE CASCADE,
+  FOREIGN KEY(household_id,recipient) REFERENCES household_members(household_id,user_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS refunds(
+  id TEXT PRIMARY KEY, entry_id TEXT NOT NULL REFERENCES entries(id),
+  cents INTEGER NOT NULL CHECK(cents>0), day TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('pending','paid','cancelled')),
+  actor TEXT NOT NULL REFERENCES users(id), changed INTEGER NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS refunds_entry ON refunds(entry_id,status);
+CREATE VIEW IF NOT EXISTS ledger_rows AS
+  SELECT e.rowid AS seq,e.id,e.household_id,e.created_by,e.amount_cents,e.direction,e.category_id,e.note,
+    e.occurred_on,e.client_uuid,e.created_at,e.updated_at,e.deleted_at,NULL AS source_id FROM entries e
+  UNION ALL
+  SELECT -r.rowid,'refund-'||r.id,e.household_id,e.created_by,-r.cents,'expense',e.category_id,'退款 · '||e.note,
+    r.day,'refund-'||r.id,r.changed,r.changed,e.deleted_at,e.id
+    FROM refunds r JOIN entries e ON e.id=r.entry_id WHERE r.status='paid';
+CREATE TABLE IF NOT EXISTS month_checks(
+  household_id TEXT NOT NULL, user_id TEXT NOT NULL, month TEXT NOT NULL, revision TEXT NOT NULL,
+  confirmed INTEGER NOT NULL, expense INTEGER NOT NULL,
+  PRIMARY KEY(household_id,user_id,month)
+);

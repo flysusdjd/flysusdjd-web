@@ -291,3 +291,63 @@ test('旧库可重复加载 schema，默认无预算，原有历史和无日志�
   assert.equal(restored.entry.category_name, '买菜');
   assert.deepEqual(env.db.prepare('PRAGMA foreign_key_check').all(), []);
 });
+
+test('V15 预算旧版本不能覆盖、取消或复活新目标',async t=>{
+  const {a}=await shared(t);
+  const update=(revision,amountCents,code=200)=>a.api('PUT',budget,{revision,amountCents},code);
+  await update(0,200000);
+  const v=(await a.api('GET',budget)).revision;
+  await update(v,250000);
+  await update(v,180000,409);
+  await update(v,null,409);
+  const next=await a.api('GET',budget);
+  assert.equal(next.amountCents,250000);
+  await update(next.revision,null);
+  await update(next.revision,100,409);
+});
+test('V15 分类、交接、角色与受限操作',async t=>{
+  const {a,b}=await shared(t);
+  const act=(x,action,id,code=200)=>x.api('POST','/manage',{action,id},code);
+  const id=a.category('餐饮');
+  await act(b,'archive',id,403);
+  await act(a,'archive',id);
+  assert.ok(!(await a.api('GET','/categories')).categories.find(c=>c.id===id));
+  await act(a,'recover',id);
+  await act(a,'transfer',b.user.id);
+  assert.equal((await b.api('GET','/manage')).transfer.recipient,b.user.id);
+  await act(b,'accept');
+  assert.equal((await b.api('GET','/me')).user.role,'owner');
+  await act(a,'archive',id,403);
+  await act(b,'accept',undefined,409);
+  await act(b,'remove',a.user.id,409);
+});
+
+test('V15 跨月退款、预留额度、旧端和对账版本',async t=>{
+  const {a,b}=await shared(t);
+  const {entry}=await add(a.api,a.category('餐饮'),30000);
+  const path='/refunds/'+entry.id;
+  const hdr={'X-Ledger-Version':'15'};
+  const item={id:crypto.randomUUID(),cents:8000,status:'pending',day:'2026-05-03',reason:''};
+  await b.api('POST',path,item,403);
+  await a.api('POST',path,item);
+  const check='/reconcile?month=2026-05';
+  const old=await a.api('GET',check);
+  assert.equal(old.paid,0);
+  await a.api('POST',path,{...item,status:'paid',version:1,reason:'到账'});
+  await a.api('POST',check,{revision:old.revision},409);
+  await a.api('POST',path,{...item,id:crypto.randomUUID(),cents:22001},409);
+  await a.api('DELETE','/entries/'+entry.id,{version:entry.version},409);
+  await a.api('GET',april,undefined,426);
+  const stats=await a.api('GET','/stats?month=2026-05',undefined,200,hdr);
+  assert.equal(stats.total.expense,-8000);
+  assert.equal(stats.total.balance,8000);
+  assert.equal(stats.byCategory[0].cents,-8000);
+  const list=await a.api('GET','/entries?month=2026-05&all=1',undefined,200,hdr);
+  assert.equal(list.entries[0].source_id,entry.id);
+  const current=await a.api('GET',check);
+  assert.equal(current.paid,8000);
+  await a.api('POST',check,{revision:current.revision});
+  assert.equal((await a.api('GET',check)).checks[0].revision,current.revision);
+  await a.api('POST',path,{...item,status:'cancelled',version:2,reason:'更正'});
+  assert.equal((await a.api('GET',check)).paid,0);
+});
