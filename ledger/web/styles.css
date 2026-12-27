@@ -1,4 +1,4 @@
-/* 家庭记账本 • 湖畔 */
+/* 家庭记账本 • 布局与组件 */
 :root {
   color-scheme: light;
   --bg: #f4f6fa;
@@ -2689,136 +2689,9 @@ textarea:focus-visible {
   margin-top: 8px;
 }
 
-/* 登录 · 风景与磨砂表单 */
-.auth {
-  --gutter: clamp(28px, 7.5vw, 145px);
-  position: relative;
-  display: grid;
-  min-height: 100vh;
-  min-height: 100svh;
-  color: white;
-  background: #254578;
-  isolation: isolate;
-}
-.auth::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  background:
-    linear-gradient(90deg,#0b244d80,transparent 47%),
-    linear-gradient(0deg,#0b1e4599,transparent 26%),
-    url("/lake.webp") center / cover;
-}
-[data-tone="dark"] .auth::before { filter: brightness(.62) saturate(.9) }
-.auth__shell {
-  display: grid;
-  grid-template-columns: minmax(0,1fr) clamp(385px,32vw,440px);
-  align-items: center;
-  padding: 0 var(--gutter);
-  gap: 28px;
-}
-.auth__brand {
-  display: flex;
-  align-self: stretch;
-  flex-direction: column;
-  align-items: start;
-  padding: clamp(32px,7vh,90px) 0;
-  text-shadow: 0 2px 18px #09234d33;
-}
-.auth__brand .brand { gap: 13px }
-.auth__brand .brand__name { font-size: 20px; letter-spacing: .025em }
-.auth__story { margin: auto 0; padding: 48px 0 9vh }
-.auth__title {
-  font-size: clamp(44px,5.1vw,82px);
-  font-weight: 650;
-  line-height: 1.23;
-  letter-spacing: -.035em;
-}
-.auth__lede { font-size: clamp(15px,1.25vw,19px); margin-top: 20px; font-weight: 450 }
-.auth__features, .auth__features span { display: flex; align-items: center }
-.auth__features { gap: clamp(15px,2.6vw,48px); font-size: 14px; font-weight: 500 }
-.auth__features span { gap: 8px }
-:is(.auth__features,#authAppearance) svg,.scope-icon {
-  width: 20px; height: 20px; fill: none; stroke: currentColor;
-  stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round;
-}
-#authAppearance {
-  position: absolute;
-  top: max(24px,env(safe-area-inset-top));
-  right: 26px;
-  display: grid; place-items: center;
-  width: 42px; height: 42px;
-  border-radius: 50%;
-  background: #15295830;
-  border: 1px solid #fff6;
-  backdrop-filter: blur(20px);
-}
-#authAppearance:hover { background: #0d245f55 }
-.auth__form {
-  margin: 80px 0;
-  padding: clamp(29px,3vw,42px);
-  border: 1px solid #ffffff91;
-  border-radius: 34px;
-  background: var(--glass);
-  color: var(--text);
-  -webkit-backdrop-filter: blur(36px) saturate(145%);
-  backdrop-filter: blur(36px) saturate(145%);
-  box-shadow: inset 0 1px 1px #fff4, 0 24px 80px #04132f36;
-}
-[data-tone="dark"] .auth__form { border-color: #fff3; box-shadow: 0 28px 92px #0005 }
-.authcard__head h2 { font-weight: 650; font-size: 30px; letter-spacing: -.03em }
-.authcard__head p { color: var(--text-2); font-size: 14px; margin-top: 3px }
-.authcard .segmented { margin: 26px 0 22px; background: #6873891c; border-color: transparent }
-.authform { gap: 18px }
-.authform .field { gap: 7px }
-.field__box { border-radius: 14px; height: 50px; background: color-mix(in srgb,var(--surface) 80%,transparent) }
-.field__box:focus-within,.searchbox:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px #3485ff24 }
-.field__box input:focus-visible,.searchbox input:focus-visible { outline: none }
-.field__hint { margin: 0 }
-.field__label { font-size: 13px }
-.field__box input::placeholder,.searchbox input::placeholder { color: var(--muted); opacity: .87 }
-#authSubmit { height: 50px; border-radius: 16px; margin-top: 7px; font-size: 16px }
-#authSubmit:disabled { background: var(--primary); color: #fff; opacity: .82 }
-.authcard { position: relative }
-.authcard__foot { font-size: 12px; color: var(--text-2); text-align: center; position:absolute; left: 0; right:0; top:calc(100% + 6px) }
-@media (max-width: 1000px) {
-  .auth { --gutter: 5vw }
-  .auth__features { gap: 13px; font-size: 12.5px }
-}
-@media (max-width: 800px) {
-  .auth { --gutter: 18px; align-items: center }
-  .auth::before {
-    background:
-      linear-gradient(180deg,#0d285375,#05206338 20%,transparent 32%,transparent 46%,#102c5b 65%),
-      url("/lake.webp") 44% top / auto 66% no-repeat, #102c5b;
-  }
-  .auth__shell { width: min(100%,480px); margin: auto; grid-template-columns: minmax(0,1fr); gap: 0; padding-block: max(22px,env(safe-area-inset-top)) max(24px,env(safe-area-inset-bottom)) }
-  .auth__brand { padding: 0 4px; gap: 0; align-items:center }
-  .auth__brand .brand { gap: 10px }
-  .auth__brand .brand__name { font-size: 18px }
-  .auth__brand .brand__mark { width: 35px; height: 35px }
-  .auth__story { padding: 17px 0 clamp(85px,19svh,210px) }
-  .auth__title { font-size: clamp(22px,6.5vw,32px); text-shadow: 0 2px 15px #0b215ba8 }
-  .auth__title br,.auth__lede,.auth__features { display: none }
-  .auth__form { margin:0; padding: 25px 24px 31px; border-radius: 28px }
-  .authcard__head h2 { font-size: 25px }
-  .authcard__head p { display:none }
-  .authcard .segmented { margin: 15px 0 17px }
-  .authform { gap: 13px }
-  .field__box input { font-size: 16px }
-  #authAppearance { right:16px; top:max(16px,env(safe-area-inset-top)); width:38px; height:38px }
-  .auth:has([data-mode="register"].segmented) .auth__story { padding-bottom: 38px }
-}
-@media (max-height:710px) and (max-width:800px) {
-  .auth__story { padding: 10px 0 38px }
-  .auth__form { padding: 18px 18px 30px }
-}
-@media (max-height:520px) {
-  .auth__story { display:none }
-  .auth__brand { padding-bottom: 18px }
-}
-
+/* 登录版式由 orchard.css 提供 */
+:is(.auth__features,#authAppearance) svg,.scope-icon {width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.field__box input:focus-visible,.searchbox input:focus-visible{outline:none}
 /* 布局和导航 */
 button, input, select { touch-action: manipulation }
 button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px }
@@ -2907,7 +2780,7 @@ button { -webkit-tap-highlight-color: transparent }
 }
 .compose > .card { min-width:0; padding: 20px }
 .compose .compose__amount,.summary .summary__cell:first-child,.profile-panel {
-  background: linear-gradient(100deg,#0c244ecf,#10285c54 60%,#10285c24),url("/lake.webp") center 60% / cover;
+  background: #033c2b;
   color: #fff;
   border: 0;
 }
@@ -3152,7 +3025,7 @@ button { -webkit-tap-highlight-color: transparent }
 .modal__title { font-size:20px }
 .toast { border-radius:22px; background:#191f2feb; backdrop-filter:blur(12px) }
 [data-tone="dark"] .toast { background:#383e4ef5; border:1px solid var(--line-strong) }
-[data-tone="dark"] :is(.cal__day.is-selected,.cal__day.is-on,.cal__mon.is-on) { background:#095dcf; color:white }
+[data-tone="dark"] :is(.cal__day.is-selected,.cal__day.is-on,.cal__mon.is-on) { background:#16604b; color:white }
 @media(min-width:900px) {
   [data-page="me"] .view { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; align-content:start }
   [data-page="me"] .panel { margin:0 }
@@ -3246,7 +3119,7 @@ button { -webkit-tap-highlight-color: transparent }
   .tabbar {
     inset:0 auto 0 calc(8px + env(safe-area-inset-left));
     grid-template-columns:1fr;
-    grid-template-rows:repeat(4,1fr);
+    grid-template-rows:repeat(5,1fr);
     width:60px; height:min(92svh,300px); border-radius:28px;
   }
   .tabbar .nav__item { align-content:center; border-radius:23px }

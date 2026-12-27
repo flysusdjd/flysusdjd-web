@@ -12,16 +12,18 @@
  * 4. 金额用整数分。Money is integer cents.
  */
 
-const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' };
+const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
 
 const ok = (data, extra = {}) =>
   new Response(JSON.stringify(data), { status: 200, headers: { ...JSON_HEADERS, ...extra } });
 
-const fail = (status, code, message) =>
-  new Response(JSON.stringify({ error: code, message }), { status, headers: JSON_HEADERS });
+const fail = (status, code, message, extra = {}) =>
+  new Response(JSON.stringify({ error: code, message, ...extra }), { status, headers: JSON_HEADERS });
 
 const bad = (message) => fail(400, 'bad_request', message);
 const unauth = () => fail(401, 'unauthorized', '请先登录 / Please sign in');
+const ownerOnly = () => fail(403, 'forbidden', '仅创建者可以执行此操作');
+const contextChanged = () => fail(409, 'context_changed', '账号或账本已切换，请刷新后再操作');
 
 const now = () => Math.floor(Date.now() / 1000);
 const uid = () => crypto.randomUUID();
@@ -69,8 +71,10 @@ function sessionCookie(token, request, maxAge = 60 * 60 * 24 * 30) {
   return `sid=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${maxAge}${secure}`;
 }
 
-const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s));
-const isMonth = (s) => /^\d{4}-\d{2}$/.test(s);
+const isDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s)
+  && Number.isFinite(Date.parse(s)) && new Date(s).toISOString().slice(0, 10) === s;
+const isMonth = (s) => /^\d{4}-(0[1-9]|1[0-2])$/.test(s);
+const isAmount = (n) => Number.isSafeInteger(n) && n > 0 && n <= 100_000_000;
 const clampInt = (v, min, max, dflt) => {
   const n = Number.parseInt(v, 10);
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : dflt;
@@ -97,7 +101,9 @@ async function currentUser(request, env) {
   const member = await env.DB.prepare(
     `SELECT m.household_id, m.role, h.name AS household_name
        FROM household_members m JOIN households h ON h.id = m.household_id
-      WHERE m.user_id = ? ORDER BY m.joined_at DESC LIMIT 1`,
+       LEFT JOIN active_households a ON a.user_id = m.user_id
+      WHERE m.user_id = ?
+      ORDER BY (a.household_id = m.household_id) DESC, m.joined_at DESC, m.rowid DESC LIMIT 1`,
   )
     .bind(row.user_id)
     .first();
@@ -132,13 +138,13 @@ const DEFAULT_CATEGORIES = [
   ['工资', '💰', 'income'], ['奖金', '🎉', 'income'], ['其他收入', '✨', 'income'],
 ];
 
-async function seedCategories(env, householdId) {
-  const stmts = DEFAULT_CATEGORIES.map(([name, emoji, direction], i) =>
+function defaultCategories(env, householdId) {
+  return DEFAULT_CATEGORIES.map(([name, emoji, direction], i) =>
     env.DB.prepare(
-      'INSERT INTO categories (id, household_id, name, emoji, direction, sort) VALUES (?, ?, ?, ?, ?, ?)',
-    ).bind(uid(), householdId, name, emoji, direction, i),
+      `INSERT INTO categories (id, household_id, name, emoji, direction, sort)
+       SELECT ?, id, ?, ?, ?, ? FROM households WHERE id = ?`,
+    ).bind(uid(), name, emoji, direction, i, householdId),
   );
-  await env.DB.batch(stmts);
 }
 
 /* ------------------------------------------------------------------ 路由 */
@@ -167,16 +173,8 @@ async function register(request, env) {
     env.DB.prepare(
       'INSERT INTO users (id, username, display_name, pwd_hash, created_at) VALUES (?, ?, ?, ?, ?)',
     ).bind(userId, username, displayName, pwdHash, t),
-    env.DB.prepare('INSERT INTO households (id, name, created_at) VALUES (?, ?, ?)').bind(
-      householdId,
-      '我们的家',
-      t,
-    ),
-    env.DB.prepare(
-      "INSERT INTO household_members (household_id, user_id, role, joined_at) VALUES (?, ?, 'owner', ?)",
-    ).bind(householdId, userId, t),
+    ...newHousehold(env, userId, householdId, '我们的家'),
   ]);
-  await seedCategories(env, householdId);
 
   const cookie = await startSession(env, userId, request);
   return ok({ ok: true, user: { id: userId, username, displayName } }, { 'Set-Cookie': cookie });
@@ -301,20 +299,20 @@ function memberClause(scope, user) {
 }
 
 /**
- * 日期范围：优先 from/to（YYYY-MM-DD），否则退回 month（YYYY-MM）。
- * Date range: use from/to when both are valid dates, otherwise fall back to month.
+ * 显式指定范围时，不要在日期输错后悄悄导出另一个月。
  */
 function rangeClause(url) {
   const from = url.searchParams.get('from');
   const to = url.searchParams.get('to');
-  if (from && to && isDate(from) && isDate(to) && from <= to) {
+  if (from !== null || to !== null) {
+    if (!isDate(from) || !isDate(to) || from > to) return null;
     return {
       sql: ' AND occurred_on BETWEEN ? AND ?',
       params: [from, to],
       range: { kind: 'range', from, to },
     };
   }
-  const month = url.searchParams.get('month') || new Date().toISOString().slice(0, 7);
+  const month = url.searchParams.get('month') ?? new Date().toISOString().slice(0, 7);
   if (!isMonth(month)) return null;
   return {
     sql: ' AND occurred_on LIKE ?',
@@ -323,146 +321,199 @@ function rangeClause(url) {
   };
 }
 
+// 同一条记录每次写入都追加一条历史。未留历史的旧数据也能直接按版本 0 编辑。
+const VERSION_SQL = '(SELECT COUNT(*) FROM entry_log l WHERE l.entry_id = e.id)';
+const ENTRY_SQL = `SELECT e.id, e.amount_cents, e.direction, e.category_id, e.note, e.occurred_on,
+                          e.created_by, e.client_uuid, e.updated_at, e.deleted_at, ${VERSION_SQL} AS version,
+                          u.display_name AS author_name, c.name AS category_name, c.emoji AS category_emoji
+                     FROM entries e
+                     JOIN users u ON u.id = e.created_by
+                     LEFT JOIN categories c ON c.id = e.category_id AND c.household_id = e.household_id
+                    WHERE e.household_id = ?`;
+
+function findEntry(env, user, id) {
+  return env.DB.prepare(`${ENTRY_SQL} AND e.id = ?`).bind(user.householdId, id).first();
+}
+
 async function listEntries(request, env, user) {
   const url = new URL(request.url);
+  const p = url.searchParams;
   const r = rangeClause(url);
   if (!r) return bad('日期范围不对 / Bad date range');
-  const scope = url.searchParams.get('member') || 'all';
-  const q = (url.searchParams.get('q') || '').trim();
-
+  const scope = p.get('member') || 'all';
+  const q = (p.get('q') || '').trim();
   const m = memberClause(scope, user);
-  let sql = `SELECT e.id, e.amount_cents, e.direction, e.category_id, e.note, e.occurred_on,
-                    e.created_by, e.client_uuid, u.display_name AS author_name,
-                    c.name AS category_name, c.emoji AS category_emoji
-               FROM entries e
-               JOIN users u ON u.id = e.created_by
-               LEFT JOIN categories c ON c.id = e.category_id
-              WHERE e.household_id = ? AND e.deleted_at IS NULL${r.sql}${m.sql}`;
+  let sql = `${ENTRY_SQL} AND e.deleted_at IS NULL${r.sql}${m.sql}`;
   const params = [user.householdId, ...r.params, ...m.params];
   if (q) {
     sql += ' AND (e.note LIKE ? OR c.name LIKE ?)';
     params.push(`%${q}%`, `%${q}%`);
   }
-  sql += ' ORDER BY e.occurred_on DESC, e.created_at DESC LIMIT 500';
-
+  if (p.get('direction') && p.get('direction') !== 'all') {
+    if (!['expense', 'income'].includes(p.get('direction'))) return bad('收支方向不对');
+    sql += ' AND e.direction = ?';
+    params.push(p.get('direction'));
+  }
+  if (p.get('categoryId') && p.get('categoryId') !== 'all') {
+    sql += ' AND e.category_id = ?';
+    params.push(p.get('categoryId'));
+  }
+  for (const [key, op] of [['minCents', '>='], ['maxCents', '<=']]) {
+    if (!p.get(key)) continue;
+    const amount = Number(p.get(key));
+    if (!Number.isSafeInteger(amount) || amount < 0) return bad('金额范围不对');
+    sql += ` AND e.amount_cents ${op} ?`;
+    params.push(amount);
+  }
+  // 全量导出在一次 SELECT 内取快照，避免翻页时混入后来确认的记录。
+  const complete = p.get('all') === '1';
+  sql += ' ORDER BY e.occurred_on DESC, e.created_at DESC, e.rowid DESC';
+  if (!complete) {
+    sql += ' LIMIT ? OFFSET ?';
+    params.push(clampInt(p.get('limit'), 1, 500, 500), clampInt(p.get('offset'), 0, 2147483647, 0));
+  }
   const rows = await env.DB.prepare(sql).bind(...params).all();
-  return ok({ entries: rows.results ?? [], range: r.range, month: r.range.month, scope });
+  const entries = rows.results ?? [];
+  return ok({ entries, range: r.range, month: r.range.month, scope, complete,
+    ...(complete ? { total: entries.length } : {}) });
+}
+
+function entrySnapshot(row) {
+  const { amount_cents, direction, category_id, category_name, note, occurred_on, deleted_at } = row;
+  return { amount_cents, direction, category_id, category_name, note, occurred_on, deleted_at };
 }
 
 async function createEntry(request, env, user) {
   const body = await request.json().catch(() => null);
   if (!body) return bad('请求格式不对');
-
-  const amountCents = clampInt(body.amountCents, 0, 100_000_000, 0);
-  if (amountCents <= 0) return bad('金额要大于 0 / Amount must be > 0');
-
-  const direction = body.direction === 'income' ? 'income' : 'expense';
-  const categoryId = String(body.categoryId || '');
-  const cat = await env.DB.prepare(
-    'SELECT id FROM categories WHERE id = ? AND household_id = ?',
-  )
-    .bind(categoryId, user.householdId)
-    .first();
-  if (!cat) return bad('分类不存在 / Unknown category');
-
-  const occurredOn = isDate(body.occurredOn) ? body.occurredOn : new Date().toISOString().slice(0, 10);
+  const { amountCents, direction = 'expense', categoryId, occurredOn = new Date().toISOString().slice(0, 10) } = body;
+  if (!isAmount(amountCents)) return bad('金额须为正整数分，最多 100 万元');
+  if (!isDate(occurredOn)) return bad('日期不对');
+  if (!['income', 'expense'].includes(direction)) return bad('收支方向不对');
+  if (typeof categoryId !== 'string') return bad('请选择分类');
   const note = String(body.note || '').slice(0, 120);
-  const clientUuid = String(body.clientUuid || uid()).slice(0, 64);
-  const t = now();
-
-  // 离线重放可能重复提交：靠 (household_id, client_uuid) 唯一索引做幂等
-  const existing = await env.DB.prepare(
-    'SELECT id, amount_cents, direction, category_id, note, occurred_on, created_by FROM entries WHERE household_id = ? AND client_uuid = ?',
-  )
-    .bind(user.householdId, clientUuid)
-    .first();
-  if (existing) return ok({ ok: true, duplicate: true, entry: existing });
+  const clientUuid = body.clientUuid ?? uid();
+  if (typeof clientUuid !== 'string' || !clientUuid.trim() || clientUuid.length > 64) return bad('记录编号不对');
+  const cat = await env.DB.prepare(
+    'SELECT name FROM categories WHERE id = ? AND household_id = ? AND direction = ? AND archived_at IS NULL',
+  ).bind(categoryId, user.householdId, direction).first();
+  if (!cat) return bad('分类不存在、已归档或收支方向不匹配');
 
   const id = uid();
-  await env.DB.batch([
+  const t = now();
+  const after = { amount_cents: amountCents, direction, category_id: categoryId, category_name: cat.name,
+    note, occurred_on: occurredOn, deleted_at: null };
+  // 唯一索引同时处理并发重试；只有成功插入的新 ID 才追加创建历史。
+  const [insert, , rows] = await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO entries (id, household_id, created_by, amount_cents, direction, category_id, note,
                             occurred_on, client_uuid, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).bind(id, user.householdId, user.id, amountCents, direction, categoryId, note, occurredOn, clientUuid, t, t),
+       SELECT ?, household_id, user_id, ?, ?, ?, ?, ?, ?, ?, ? FROM household_members
+        WHERE household_id = ? AND user_id = ?
+       ON CONFLICT(household_id, client_uuid) DO NOTHING`,
+    ).bind(id, amountCents, direction, categoryId, note, occurredOn, clientUuid, t, t, user.householdId, user.id),
     env.DB.prepare(
-      'INSERT INTO entry_log (entry_id, actor_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)',
-    ).bind(id, user.id, 'create', `${direction} ${amountCents}`, t),
+      `INSERT INTO entry_log (entry_id, actor_id, action, detail, created_at)
+       SELECT id, created_by, 'create', ?, created_at FROM entries WHERE id = ?`,
+    ).bind(JSON.stringify({ before: null, after, reason: '' }), id),
+    env.DB.prepare(`${ENTRY_SQL} AND e.client_uuid = ?`).bind(user.householdId, clientUuid),
   ]);
-
-  return ok({ ok: true, entry: { id, amountCents, direction, categoryId, note, occurredOn, createdBy: user.id } });
+  const row = rows.results[0];
+  if (!row) return contextChanged();
+  if (row.created_by !== user.id) return fail(409, 'client_uuid_conflict', '记录编号冲突，请重新记账');
+  return ok({ ok: true, duplicate: !insert.meta.changes, entry: {
+    ...row, amountCents: row.amount_cents, categoryId: row.category_id,
+    occurredOn: row.occurred_on, createdBy: row.created_by, clientUuid: row.client_uuid,
+  } });
 }
 
-async function updateEntry(request, env, user, id) {
-  const body = await request.json().catch(() => null);
-  if (!body) return bad('请求格式不对');
-  const row = await env.DB.prepare(
-    'SELECT * FROM entries WHERE id = ? AND household_id = ? AND deleted_at IS NULL',
-  )
-    .bind(id, user.householdId)
-    .first();
-  if (!row) return fail(404, 'not_found', '这笔账不存在或已删除');
+const versionConflict = (current) => fail(409, 'version_conflict', '这笔账已变更，请核对最新记录再操作', { current });
 
-  const amountCents =
-    body.amountCents === undefined ? row.amount_cents : clampInt(body.amountCents, 1, 100_000_000, row.amount_cents);
-  const direction =
-    body.direction === undefined ? row.direction : body.direction === 'income' ? 'income' : 'expense';
-  const note = body.note === undefined ? row.note : String(body.note).slice(0, 120);
-  const occurredOn = isDate(body.occurredOn) ? body.occurredOn : row.occurred_on;
-  const categoryId = body.categoryId ? String(body.categoryId) : row.category_id;
+async function changeEntry(request, env, user, id, action) {
+  const body = request.body ? await request.json().catch(() => null) : {};
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return bad('请求格式不对');
+  const row = await findEntry(env, user, id);
+  if (!row) return fail(404, 'not_found', '这笔账不存在');
+  const own = row.created_by === user.id;
+  if (!own && user.role !== 'owner') return fail(403, 'forbidden', '普通成员只能修改自己的记录');
+  const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+  if (!own && !reason) return bad('请填写代为操作的原因');
+  if (reason.length > 120) return bad('原因请控制在 120 字以内');
+  // 兼容旧客户端不带版本的自有记录操作；新版用读到的版本校验，包括删除和恢复。
+  const legacy = own && body.version === undefined && !request.headers.has('X-Household-Id');
+  if (!legacy && body.version !== row.version) return versionConflict(row);
+  if ((row.deleted_at !== null) !== (action === 'restore')) return versionConflict(row);
 
   const t = now();
-  await env.DB.batch([
+  const before = entrySnapshot(row);
+  const after = { ...before };
+  if (action === 'update') {
+    if (body.amountCents !== undefined) after.amount_cents = body.amountCents;
+    if (body.direction !== undefined) after.direction = body.direction;
+    if (body.categoryId !== undefined) after.category_id = body.categoryId;
+    if (body.occurredOn !== undefined) after.occurred_on = body.occurredOn;
+    if (body.note !== undefined) after.note = String(body.note).slice(0, 120);
+    if (!isAmount(after.amount_cents)) return bad('金额须为正整数分，最多 100 万元');
+    if (!isDate(after.occurred_on)) return bad('日期不对');
+    if (!['expense', 'income'].includes(after.direction)) return bad('收支方向不对');
+    if (typeof after.category_id !== 'string') return bad('请选择分类');
+    if (after.category_id !== before.category_id || after.direction !== before.direction) {
+      const category = await env.DB.prepare(
+        'SELECT name FROM categories WHERE id = ? AND household_id = ? AND direction = ? AND archived_at IS NULL',
+      ).bind(after.category_id, user.householdId, after.direction).first();
+      if (!category) return bad('分类不存在、已归档或收支方向不匹配');
+      after.category_name = category.name;
+    }
+  } else {
+    after.deleted_at = action === 'delete' ? t : null;
+  }
+
+  // 写入时再次核对角色和版本，历史与账目在同一事务中提交，冲突不追加历史。
+  const [write, , rows] = await env.DB.batch([
     env.DB.prepare(
-      `UPDATE entries SET amount_cents = ?, direction = ?, note = ?, occurred_on = ?, category_id = ?, updated_at = ?
-        WHERE id = ?`,
-    ).bind(amountCents, direction, note, occurredOn, categoryId, t, id),
+      `UPDATE entries AS e SET amount_cents = ?, direction = ?, note = ?, occurred_on = ?,
+                               category_id = ?, updated_at = ?, deleted_at = ?
+        WHERE id = ? AND household_id = ? AND ${VERSION_SQL} = ?
+          AND EXISTS (SELECT 1 FROM household_members m WHERE m.household_id = e.household_id
+                      AND m.user_id = ? AND (m.role = 'owner' OR e.created_by = m.user_id))`,
+    ).bind(after.amount_cents, after.direction, after.note, after.occurred_on, after.category_id, t,
+      after.deleted_at, id, user.householdId, row.version, user.id),
     env.DB.prepare(
-      'INSERT INTO entry_log (entry_id, actor_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)',
-    ).bind(id, user.id, 'update', `${row.amount_cents}->${amountCents}`, t),
+      `INSERT INTO entry_log (entry_id, actor_id, action, detail, created_at)
+       SELECT ?, ?, ?, ?, ? WHERE changes() = 1`,
+    ).bind(id, user.id, action, JSON.stringify({ before, after, reason }), t),
+    env.DB.prepare(`${ENTRY_SQL} AND e.id = ?
+      AND EXISTS (SELECT 1 FROM household_members WHERE household_id = e.household_id AND user_id = ?)`)
+      .bind(user.householdId, id, user.id),
   ]);
-  return ok({ ok: true });
+  const current = rows.results[0];
+  if (!current) return contextChanged();
+  if (!write.meta.changes) return versionConflict(current);
+  return ok({ ok: true, version: current.version, entry: current });
 }
 
-async function deleteEntry(request, env, user, id) {
-  const row = await env.DB.prepare(
-    'SELECT id FROM entries WHERE id = ? AND household_id = ? AND deleted_at IS NULL',
-  )
-    .bind(id, user.householdId)
-    .first();
-  if (!row) return fail(404, 'not_found', '这笔账不存在');
-  const t = now();
-  await env.DB.batch([
-    env.DB.prepare('UPDATE entries SET deleted_at = ?, updated_at = ? WHERE id = ?').bind(t, t, id),
-    env.DB.prepare(
-      'INSERT INTO entry_log (entry_id, actor_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)',
-    ).bind(id, user.id, 'delete', '', t),
-  ]);
-  return ok({ ok: true });
-}
-
-async function restoreEntry(request, env, user, id) {
-  const row = await env.DB.prepare('SELECT id FROM entries WHERE id = ? AND household_id = ?')
-    .bind(id, user.householdId)
-    .first();
-  if (!row) return fail(404, 'not_found', '这笔账不存在');
-  await env.DB.prepare('UPDATE entries SET deleted_at = NULL, updated_at = ? WHERE id = ?')
-    .bind(now(), id)
-    .run();
-  return ok({ ok: true });
+async function entryHistory(env, user, id) {
+  if (!(await findEntry(env, user, id))) return fail(404, 'not_found', '这笔账不存在');
+  const rows = await env.DB.prepare(
+    `SELECT l.action, l.actor_id, u.display_name AS actor_name, l.detail, l.created_at
+       FROM entry_log l LEFT JOIN users u ON u.id = l.actor_id
+      WHERE l.entry_id = ? ORDER BY l.id DESC`,
+  ).bind(id).all();
+  const history = rows.results.map((row) => {
+    const item = { ...row, reason: '', before: null, after: null };
+    if (row.detail.startsWith('{')) {
+      const { reason, before, after } = JSON.parse(row.detail);
+      Object.assign(item, { reason, before, after, detail: '' });
+    }
+    return item;
+  });
+  return ok({ history });
 }
 
 async function listDeleted(env, user) {
   const rows = await env.DB.prepare(
-    `SELECT e.id, e.amount_cents, e.direction, e.note, e.occurred_on, e.deleted_at,
-            u.display_name AS author_name, c.name AS category_name, c.emoji AS category_emoji
-       FROM entries e JOIN users u ON u.id = e.created_by
-       LEFT JOIN categories c ON c.id = e.category_id
-      WHERE e.household_id = ? AND e.deleted_at IS NOT NULL
-      ORDER BY e.deleted_at DESC LIMIT 100`,
-  )
-    .bind(user.householdId)
-    .all();
+    `${ENTRY_SQL} AND e.deleted_at IS NOT NULL ORDER BY e.deleted_at DESC, e.rowid DESC`,
+  ).bind(user.householdId).all();
   return ok({ entries: rows.results ?? [] });
 }
 
@@ -475,43 +526,27 @@ async function stats(request, env, user) {
   const scope = url.searchParams.get('member') || 'all';
   const m = memberClause(scope, user);
   const params = [user.householdId, ...r.params, ...m.params];
-  const rangeParams = [user.householdId, ...r.params];
-
-  const totals = await env.DB.prepare(
-    `SELECT direction, SUM(amount_cents) AS cents, COUNT(*) AS n
-       FROM entries
-      WHERE household_id = ? AND deleted_at IS NULL${r.sql}${m.sql}
-      GROUP BY direction`,
-  )
-    .bind(...params)
-    .all();
-
-  const byCategory = await env.DB.prepare(
-    `SELECT c.id, c.name, c.emoji, e.direction, SUM(e.amount_cents) AS cents, COUNT(*) AS n
-       FROM entries e LEFT JOIN categories c ON c.id = e.category_id
-      WHERE e.household_id = ? AND e.deleted_at IS NULL${r.sql}${m.sql}
-      GROUP BY c.id, e.direction ORDER BY cents DESC`,
-  )
-    .bind(...params)
-    .all();
-
-  const byMember = await env.DB.prepare(
-    `SELECT u.id, u.display_name, e.direction, SUM(e.amount_cents) AS cents
-       FROM entries e JOIN users u ON u.id = e.created_by
-      WHERE e.household_id = ? AND e.deleted_at IS NULL${r.sql}
-      GROUP BY u.id, e.direction`,
-  )
-    .bind(...rangeParams)
-    .all();
-
-  const byDay = await env.DB.prepare(
-    `SELECT occurred_on AS day, direction, SUM(amount_cents) AS cents
-       FROM entries
-      WHERE household_id = ? AND deleted_at IS NULL${r.sql}${m.sql}
-      GROUP BY occurred_on, direction ORDER BY occurred_on`,
-  )
-    .bind(...params)
-    .all();
+  const where = `e.household_id = ? AND e.deleted_at IS NULL${r.sql}${m.sql}`;
+  const [totals, byCategory, byMember, byDay] = await env.DB.batch([
+    env.DB.prepare(
+      `SELECT direction, SUM(amount_cents) AS cents, COUNT(*) AS n
+         FROM entries e WHERE ${where} GROUP BY direction`,
+    ).bind(...params),
+    env.DB.prepare(
+      `SELECT c.id, c.name, c.emoji, e.direction, SUM(e.amount_cents) AS cents, COUNT(*) AS n
+         FROM entries e LEFT JOIN categories c ON c.id = e.category_id AND c.household_id = e.household_id
+        WHERE ${where} GROUP BY c.id, e.direction ORDER BY cents DESC`,
+    ).bind(...params),
+    env.DB.prepare(
+      `SELECT u.id, u.display_name, e.direction, SUM(e.amount_cents) AS cents
+         FROM entries e JOIN users u ON u.id = e.created_by
+        WHERE ${where} GROUP BY u.id, e.direction`,
+    ).bind(...params),
+    env.DB.prepare(
+      `SELECT occurred_on AS day, direction, SUM(amount_cents) AS cents
+         FROM entries e WHERE ${where} GROUP BY occurred_on, direction ORDER BY occurred_on`,
+    ).bind(...params),
+  ]);
 
   const pick = (rows, dir) => rows.find((r) => r.direction === dir)?.cents ?? 0;
   const t = totals.results ?? [];
@@ -529,168 +564,209 @@ async function stats(request, env, user) {
   });
 }
 
-/* -------------------------------------------------------------- 家庭共享 */
+/* -------------------------------------------------------------- 家庭与预算 */
+
+// 仅在紧挨着的上一条变更成功时留痕，家庭日志不保存邀请码。
+function householdLog(env, user, action, detail = {}) {
+  return env.DB.prepare(
+    `INSERT INTO household_log (household_id, actor_id, action, detail, created_at)
+     SELECT ?, ?, ?, ?, ? WHERE changes() = 1`,
+  ).bind(user.householdId, user.id, action, JSON.stringify(detail), now());
+}
+
+const OWNER_SQL = `EXISTS (SELECT 1 FROM household_members
+                            WHERE household_id = ? AND user_id = ? AND role = 'owner')`;
+
+async function budget(request, env, user) {
+  const month = new URL(request.url).searchParams.get('month');
+  if (!isMonth(month)) return bad('月份格式应为 YYYY-MM');
+  if (request.method === 'GET') {
+    const row = await env.DB.prepare(
+      'SELECT amount_cents FROM monthly_budgets WHERE household_id = ? AND month = ?',
+    ).bind(user.householdId, month).first();
+    return ok({ month, amountCents: row?.amount_cents ?? null });
+  }
+  if (user.role !== 'owner') return ownerOnly();
+  const body = await request.json().catch(() => null);
+  const amountCents = body?.amountCents;
+  if (amountCents !== null && !isAmount(amountCents)) return bad('预算须为正整数分，最多 100 万元');
+  const change = amountCents === null
+    ? env.DB.prepare(`DELETE FROM monthly_budgets WHERE household_id = ? AND month = ? AND ${OWNER_SQL}`)
+      .bind(user.householdId, month, user.householdId, user.id)
+    : env.DB.prepare(
+      `INSERT INTO monthly_budgets (household_id, month, amount_cents)
+       SELECT ?, ?, ? WHERE ${OWNER_SQL}
+       ON CONFLICT(household_id, month) DO UPDATE SET amount_cents = excluded.amount_cents`,
+    ).bind(user.householdId, month, amountCents, user.householdId, user.id);
+  const [write] = await env.DB.batch([change, householdLog(env, user, 'budget', { month, amountCents })]);
+  if (!write.meta.changes && amountCents !== null) return contextChanged();
+  return ok({ month, amountCents });
+}
+
+async function householdList(env, user) {
+  const rows = await env.DB.prepare(
+    `SELECT h.id, h.name, m.role,
+            (SELECT COUNT(*) FROM household_members x WHERE x.household_id = h.id) AS memberCount,
+            (SELECT COUNT(*) FROM entries e WHERE e.household_id = h.id AND e.deleted_at IS NULL) AS entryCount,
+            (SELECT COUNT(*) FROM entries e WHERE e.household_id = h.id AND e.deleted_at IS NULL
+                                         AND e.created_by = m.user_id) AS myEntryCount
+       FROM household_members m JOIN households h ON h.id = m.household_id
+      WHERE m.user_id = ?
+      ORDER BY (h.id = ?) DESC, (m.role = 'owner') DESC, m.joined_at DESC, m.rowid DESC`,
+  ).bind(user.id, user.householdId).all();
+  return rows.results;
+}
+
+function selectHousehold(env, userId, householdId, afterChange = false) {
+  return env.DB.prepare(
+    `INSERT INTO active_households (user_id, household_id)
+     SELECT user_id, household_id FROM household_members WHERE user_id = ? AND household_id = ?
+       ${afterChange ? 'AND changes() = 1' : ''}
+     ON CONFLICT(user_id) DO UPDATE SET household_id = excluded.household_id`,
+  ).bind(userId, householdId);
+}
+
+async function switchHousehold(request, env, user) {
+  const body = await request.json().catch(() => null);
+  if (typeof body?.householdId !== 'string') return bad('请选择账本');
+  const write = await selectHousehold(env, user.id, body.householdId).run();
+  if (!write.meta.changes) return fail(403, 'forbidden', '你无权访问此账本');
+  return ok({ ok: true, householdId: body.householdId });
+}
+
+function newHousehold(env, userId, id, name, afterChange = false) {
+  const t = now();
+  return [
+    env.DB.prepare(
+      `INSERT INTO households (id, name, created_at) SELECT ?, ?, ? ${afterChange ? 'WHERE changes() = 1' : ''}`,
+    ).bind(id, name, t),
+    env.DB.prepare(
+      `INSERT INTO household_members (household_id, user_id, role, joined_at)
+       SELECT id, ?, 'owner', ? FROM households WHERE id = ?`,
+    ).bind(userId, t, id),
+    ...defaultCategories(env, id),
+  ];
+}
+
+async function createHousehold(request, env, user) {
+  const body = await request.json().catch(() => null);
+  const name = typeof body?.name === 'string' ? body.name.trim() : '';
+  if (!name || name.length > 24) return bad('账本名称请填 1–24 个字');
+  const id = uid();
+  await env.DB.batch([...newHousehold(env, user.id, id, name), selectHousehold(env, user.id, id)]);
+  return ok({ ok: true, householdId: id, householdName: name });
+}
 
 function inviteCode() {
-  const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // 去掉易混的 0/O/1/I
+  const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
   const bytes = crypto.getRandomValues(new Uint8Array(6));
   return [...bytes].map((b) => alphabet[b % alphabet.length]).join('');
 }
 
-async function createInvite(env, user) {
-  const code = inviteCode();
-  const expires = now() + 10 * 60; // 一木那种短时效：10 分钟
-  await env.DB.prepare('UPDATE households SET invite_code = ?, invite_expires_at = ? WHERE id = ?')
-    .bind(code, expires, user.householdId)
-    .run();
-  return ok({ ok: true, code, expiresAt: expires, ttlSeconds: 600 });
+async function updateInvite(env, user, revoke = false) {
+  if (user.role !== 'owner') return ownerOnly();
+  const code = revoke ? null : inviteCode();
+  const expires = revoke ? null : now() + 600;
+  const [write] = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE households SET invite_code = ?, invite_expires_at = ?
+        WHERE id = ? AND ${OWNER_SQL} AND NOT EXISTS (SELECT 1 FROM households WHERE invite_code = ?)`,
+    ).bind(code, expires, user.householdId, user.householdId, user.id, code),
+    householdLog(env, user, revoke ? 'revoke' : 'invite'),
+  ]);
+  if (!write.meta.changes) return fail(409, 'invite_conflict', '无法更新邀请码，请刷新后重试');
+  return ok(revoke ? { ok: true } : { ok: true, code, expiresAt: expires, ttlSeconds: 600 });
 }
 
-/**
- * 退出家庭。三种情况：
- *  - 非创建者且账本里还有别人 → 直接退出成员关系
- *  - 创建者且账本里还有别人   → 把创建者身份转给最早加入的另一个人，再退出
- *  - 只剩自己一个人           → 把自己的账目与分类整体搬到新建的账本，不删任何数据
- * 无论哪种，退出后必须给这个账号留一个新账本，否则 householdId 为空、所有接口返回空。
- */
-async function leaveHousehold(request, env, user) {
-  const body = await request.json().catch(() => ({}));
-  const confirm = body?.confirm === true;
-  if (!confirm) return fail(400, 'need_confirm', '这个操作需要先确认');
-
-  const current = await env.DB.prepare(
-    'SELECT household_id, role FROM household_members WHERE user_id = ? ORDER BY joined_at DESC LIMIT 1',
-  )
-    .bind(user.id)
-    .first();
-  if (!current) return fail(409, 'no_household', '账号还没有账本');
-
-  const others = await env.DB.prepare(
-    'SELECT u.id, u.display_name, m.role, m.joined_at FROM household_members m JOIN users u ON u.id = m.user_id WHERE m.household_id = ? AND m.user_id <> ? ORDER BY m.joined_at',
-  )
-    .bind(current.household_id, user.id)
-    .all();
-  const peer = (others.results ?? [])[0];
-
-  const newHouseId = uid();
-  const t = now();
-  const newName = user.displayName ? `${user.displayName}的账本` : '我的账本';
-
-  const steps = [];
-
-  if (peer && current.role === 'owner') {
-    // 转让创建者
-    steps.push(
-      env.DB.prepare("UPDATE household_members SET role = 'owner' WHERE household_id = ? AND user_id = ?")
-        .bind(current.household_id, peer.id),
-    );
-  }
-
-  // 离开旧账本
-  steps.push(
-    env.DB.prepare('DELETE FROM household_members WHERE household_id = ? AND user_id = ?')
-      .bind(current.household_id, user.id),
-  );
-
-  // 建新账本并成为创建者
-  steps.push(
-    env.DB.prepare(
-      'INSERT INTO households (id, name, invite_code, invite_expires_at, created_at) VALUES (?, ?, NULL, NULL, ?)',
-    ).bind(newHouseId, newName, t),
-  );
-  steps.push(
-    env.DB.prepare(
-      "INSERT INTO household_members (household_id, user_id, role, joined_at) VALUES (?, ?, 'owner', ?)",
-    ).bind(newHouseId, user.id, t),
-  );
-
-  await env.DB.batch(steps);
-  await seedCategories(env, newHouseId);
-
-  // 原来那本只剩自己 → 把自己的账目和分类整体搬到新账本
-  let moved = 0;
-  if (!peer) {
-    const catMap = new Map();
-    const oldCats = await env.DB.prepare('SELECT id, name, direction FROM categories WHERE household_id = ?')
-      .bind(current.household_id)
-      .all();
-    const newCats = await env.DB.prepare('SELECT id, name, direction FROM categories WHERE household_id = ?')
-      .bind(newHouseId)
-      .all();
-    for (const c of oldCats.results ?? []) {
-      const hit = (newCats.results ?? []).find((n) => n.name === c.name && n.direction === c.direction);
-      if (hit) catMap.set(c.id, hit.id);
-    }
-    const moves = [];
-    for (const [oldId, newId] of catMap) {
-      moves.push(
-        env.DB.prepare('UPDATE entries SET household_id = ?, category_id = ? WHERE household_id = ? AND category_id = ?')
-          .bind(newHouseId, newId, current.household_id, oldId),
-      );
-    }
-    if (moves.length) await env.DB.batch(moves);
-    // 剩下对不上分类的账目也搬过去，保持数据不丢
-    await env.DB.prepare(
-      'UPDATE entries SET household_id = ? WHERE household_id = ?',
-    ).bind(newHouseId, current.household_id).run();
-
-    await env.DB.prepare('DELETE FROM households WHERE id = ?').bind(current.household_id).run();
-    moved = 1;
-  }
-
-  return ok({ ok: true, householdId: newHouseId, householdName: newName, moved });
-}
-
-async function joinHousehold(request, env, user) {
+async function joinHousehold(request, env, user, preview = false) {
   const body = await request.json().catch(() => null);
   const code = String(body?.code || '').trim().toUpperCase();
   if (!code) return bad('请输入邀请码');
-
   const house = await env.DB.prepare(
-    'SELECT id, name, invite_code, invite_expires_at FROM households WHERE invite_code = ?',
-  )
-    .bind(code)
-    .first();
-  if (!house) return fail(404, 'invalid_code', '邀请码不对');
-  if (!house.invite_expires_at || house.invite_expires_at < now())
+    `SELECT h.id, h.name, h.invite_expires_at, u.display_name AS inviterName,
+            (SELECT COUNT(*) FROM household_members x WHERE x.household_id = h.id) AS memberCount,
+            EXISTS (SELECT 1 FROM household_members x WHERE x.household_id = h.id AND x.user_id = ?) AS already
+       FROM households h JOIN household_members m ON m.household_id = h.id AND m.role = 'owner'
+       JOIN users u ON u.id = m.user_id WHERE h.invite_code = ?`,
+  ).bind(user.id, code).first();
+  if (!house) return fail(404, 'invalid_code', '邀请码无效或已使用');
+  if (!house.invite_expires_at || house.invite_expires_at <= now())
     return fail(410, 'expired', '邀请码已过期，让对方重新生成一个');
-
-  const already = await env.DB.prepare(
-    'SELECT 1 AS x FROM household_members WHERE household_id = ? AND user_id = ?',
-  )
-    .bind(house.id, user.id)
-    .first();
-  if (already) return ok({ ok: true, householdId: house.id, already: true });
-
-  await env.DB.prepare(
-    "INSERT INTO household_members (household_id, user_id, role, joined_at) VALUES (?, ?, 'member', ?)",
-  )
-    .bind(house.id, user.id, now())
-    .run();
-
-  // 把「只有我一个人，而且一笔账都没记」的旧账本收掉，免得账号挂在废弃账本上。
-  // 有账目的旧账本必须留着 —— 删掉会把 entries 一起 CASCADE 掉（旧版本真的这么干过）。
-  const oldHouses = await env.DB.prepare(
-    `SELECT m.household_id AS id,
-            (SELECT COUNT(*) FROM household_members x WHERE x.household_id = m.household_id) AS members,
-            (SELECT COUNT(*) FROM entries e WHERE e.household_id = m.household_id) AS entries
-       FROM household_members m
-      WHERE m.user_id = ? AND m.household_id <> ?`,
-  )
-    .bind(user.id, house.id)
-    .all();
-
-  for (const h of oldHouses.results ?? []) {
-    if (h.members === 1 && h.entries === 0) {
-      await env.DB.prepare('DELETE FROM household_members WHERE household_id = ?').bind(h.id).run();
-      await env.DB.prepare('DELETE FROM households WHERE id = ?').bind(h.id).run();
-    }
+  const info = { householdName: house.name, inviterName: house.inviterName,
+    memberCount: house.memberCount, already: Boolean(house.already) };
+  if (preview) return ok(info);
+  if (house.already) {
+    await selectHousehold(env, user.id, house.id).run();
+    return ok({ ok: true, householdId: house.id, ...info });
   }
 
-  await env.DB.prepare('UPDATE households SET invite_code = NULL, invite_expires_at = NULL WHERE id = ?')
-    .bind(house.id)
-    .run();
-  return ok({ ok: true, householdId: house.id, householdName: house.name, joinedAt: now() });
+  // 在同一事务中再次校验邀请码、创建成员、消耗邀请码并切换。任何旧账本均保留。
+  const t = now();
+  const [joined] = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO household_members (household_id, user_id, role, joined_at)
+       SELECT id, ?, 'member', ? FROM households WHERE id = ? AND invite_code = ? AND invite_expires_at > ?
+       ON CONFLICT(household_id, user_id) DO NOTHING`,
+    ).bind(user.id, t, house.id, code, t),
+    env.DB.prepare(
+      'UPDATE households SET invite_code = NULL, invite_expires_at = NULL WHERE id = ? AND changes() = 1',
+    ).bind(house.id),
+    householdLog(env, { ...user, householdId: house.id }, 'join'),
+    selectHousehold(env, user.id, house.id, true),
+  ]);
+  if (!joined.meta.changes) return fail(409, 'invalid_code', '邀请码无效或已使用');
+  return ok({ ok: true, householdId: house.id, householdName: house.name, joinedAt: t });
+}
+
+async function leaveHousehold(request, env, user) {
+  const houses = await householdList(env, user);
+  const current = houses.find((h) => h.id === user.householdId);
+  if (!current) return contextChanged();
+  const successor = user.role === 'owner' ? await env.DB.prepare(
+    `SELECT m.user_id AS id, u.display_name AS displayName
+       FROM household_members m JOIN users u ON u.id = m.user_id
+      WHERE m.household_id = ? AND m.user_id <> ? ORDER BY m.joined_at, m.rowid LIMIT 1`,
+  ).bind(user.householdId, user.id).first() : null;
+  // 优先回到独立拥有的原账本。旧版若清理过所有空账本，才需要补建一本。
+  const others = houses.filter((h) => h !== current);
+  const fallback = others.find((h) => h.role === 'owner' && h.memberCount === 1) || others[0];
+  const name = fallback?.name || `${user.displayName}的账本`;
+  if (request.method === 'GET') {
+    return ok({ householdId: current.id, householdName: current.name, memberCount: current.memberCount,
+      myEntryCount: current.myEntryCount, totalCount: current.entryCount, canLeave: current.memberCount > 1,
+      transferTo: successor, nextHouseholdName: current.memberCount > 1 ? name : current.name });
+  }
+  const body = await request.json().catch(() => null);
+  if (body?.confirm !== true) return fail(400, 'need_confirm', '请先确认退出后的记录归属');
+  if (body.householdId !== undefined && body.householdId !== current.id) return contextChanged();
+  if (current.memberCount === 1) return fail(409, 'last_member', '只剩你一人，账本已保留，可切换到其他账本');
+  if (user.role === 'owner' && (!successor || body.transferTo !== successor.id)) {
+    return fail(409, 'need_transfer', '请先确认接手的家庭成员');
+  }
+
+  const nextId = fallback?.id || uid();
+  const steps = [];
+  if (successor) {
+    steps.push(env.DB.prepare(
+      `UPDATE household_members SET role = 'owner' WHERE household_id = ? AND user_id = ? AND ${OWNER_SQL}`,
+    ).bind(current.id, successor.id, current.id, user.id));
+    steps.push(env.DB.prepare(
+      'UPDATE households SET invite_code = NULL, invite_expires_at = NULL WHERE id = ? AND changes() = 1',
+    ).bind(current.id));
+  }
+  const leaveIndex = steps.length;
+  steps.push(env.DB.prepare(
+    `DELETE FROM household_members WHERE household_id = ? AND user_id = ? AND role = ?
+       AND EXISTS (SELECT 1 FROM household_members m WHERE m.household_id = ?
+                   AND m.user_id <> ? AND m.role = 'owner')`,
+  ).bind(current.id, user.id, user.role, current.id, user.id));
+  steps.push(householdLog(env, user, 'leave', { transferTo: successor?.id ?? null }));
+  // 另一端已先退出或交接失败时，后续步骤不能新建或切换账本。
+  if (!fallback) steps.push(...newHousehold(env, user.id, nextId, name, true));
+  steps.push(selectHousehold(env, user.id, nextId, true));
+  const results = await env.DB.batch(steps);
+  if (!results[leaveIndex].meta.changes) return contextChanged();
+  return ok({ ok: true, householdId: nextId, householdName: name, moved: 0 });
 }
 
 /* ------------------------------------------------------------------ 入口 */
@@ -716,6 +792,11 @@ export default {
       if (!user.householdId) return fail(409, 'no_household', '账号还没有账本');
 
       if (pathname === '/api/me' && method === 'GET') return await me(request, env, user);
+      const expectedUser = request.headers.get('X-User-Id');
+      const expectedHouse = request.headers.get('X-Household-Id');
+      if ((expectedUser && expectedUser !== user.id) || (expectedHouse && expectedHouse !== user.householdId)) {
+        return contextChanged();
+      }
       if (pathname === '/api/me' && method === 'PATCH') return await updateMe(request, env, user);
       if (pathname === '/api/categories' && method === 'GET') return await listCategories(env, user);
       if (pathname === '/api/categories' && method === 'POST') return await createCategory(request, env, user);
@@ -727,17 +808,27 @@ export default {
       const entryMatch = pathname.match(/^\/api\/entries\/([\w-]+)$/);
       if (entryMatch) {
         const id = entryMatch[1];
-        if (method === 'PATCH' || method === 'PUT') return await updateEntry(request, env, user, id);
-        if (method === 'DELETE') return await deleteEntry(request, env, user, id);
+        if (method === 'PATCH' || method === 'PUT') return await changeEntry(request, env, user, id, 'update');
+        if (method === 'DELETE') return await changeEntry(request, env, user, id, 'delete');
       }
       const restoreMatch = pathname.match(/^\/api\/entries\/([\w-]+)\/restore$/);
-      if (restoreMatch && method === 'POST') return await restoreEntry(request, env, user, restoreMatch[1]);
+      if (restoreMatch && method === 'POST') return await changeEntry(request, env, user, restoreMatch[1], 'restore');
+      const historyMatch = pathname.match(/^\/api\/entries\/([\w-]+)\/history$/);
+      if (historyMatch && method === 'GET') return await entryHistory(env, user, historyMatch[1]);
 
       if (pathname === '/api/stats' && method === 'GET') return await stats(request, env, user);
 
-      if (pathname === '/api/household/invite' && method === 'POST') return await createInvite(env, user);
+      if (pathname === '/api/budget' && ['GET', 'PUT'].includes(method)) return await budget(request, env, user);
+      if (pathname === '/api/households' && method === 'GET') {
+        return ok({ householdId: user.householdId, households: await householdList(env, user) });
+      }
+      if (pathname === '/api/households' && method === 'POST') return await createHousehold(request, env, user);
+      if (pathname === '/api/households/switch' && method === 'POST') return await switchHousehold(request, env, user);
+      if (pathname === '/api/household/invite' && method === 'POST') return await updateInvite(env, user);
+      if (pathname === '/api/household/revoke' && method === 'POST') return await updateInvite(env, user, true);
+      if (pathname === '/api/household/preview' && method === 'POST') return await joinHousehold(request, env, user, true);
       if (pathname === '/api/household/join' && method === 'POST') return await joinHousehold(request, env, user);
-      if (pathname === '/api/household/leave' && method === 'POST') return await leaveHousehold(request, env, user);
+      if (pathname === '/api/household/leave' && ['GET', 'POST'].includes(method)) return await leaveHousehold(request, env, user);
 
       return fail(404, 'not_found', '没有这个接口 / Unknown endpoint');
     } catch (err) {

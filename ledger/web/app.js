@@ -1,7 +1,5 @@
-/* =============================================================================
-   家庭记账本 · Family Ledger  —  app.js (v3)
-   数据结构与接口沿用 worker/index.js，不新增后端字段。
-   ============================================================================= */
+/* 家庭记账本 · V14 橘园 */
+import { createOrchard } from './orchard.js?v=14';
 
 import { cellLabel, lunarLine, termOf, solarToLunar } from './lunar.js';
 
@@ -74,7 +72,7 @@ function paintAppearance() {
   const mode = root.dataset.appearance;
   const dark = mode === 'dark' || (mode === 'system' && prefersDark.matches);
   root.dataset.tone = dark ? 'dark' : 'light';
-  $('meta[name="theme-color"]').content = dark ? '#101114' : '#f4f6fa';
+  $('meta[name="theme-color"]').content = dark ? '#101f1a' : '#f7f5ee';
   const toggle = $('#authAppearance');
   toggle.innerHTML = dark
     ? '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19m0-14-1.5 1.5m-11 11L5 19"/></svg>'
@@ -171,86 +169,131 @@ function readOutbox(key=boxKey()){
   try { const items=JSON.parse(localStorage.getItem(key)||'[]'); return Array.isArray(items)?items:[] } catch { return [] }
 }
 function writeOutbox(items,key){
-  try { localStorage.setItem(key,JSON.stringify(items)); return true } catch { return false }
+  try {
+    if (items.length) localStorage.setItem(key, JSON.stringify(items));
+    else localStorage.removeItem(key);
+    return true;
+  } catch { return false; }
+}
+function enqueueEntry(key, payload) {
+  const list = [...readOutbox(key), payload];
+  if (writeOutbox(list, key)) return true;
+  // 容量紧张时先腾出可重建的明细缓存，绝不清除其他人的待传记录。
+  invalidateCache(['/api/entries', '/api/stats', '/api/entries/deleted']);
+  return writeOutbox(list, key);
 }
 function syncNotice(){
   const bar=document.getElementById('pendingNotice');
   if(!bar)return;
   const n=readOutbox().length, old=readOutbox('outbox').length;
-  bar.hidden=!n&&!old;
-  bar.textContent=old?'旧版有 '+old+' 笔待核对，无法确认所属账号，已保留在本机。':'';
+  bar.hidden=!n&&!old&&!state.offline&&!state.retrySave;
+  bar.textContent=(state.offline?'离线查看 · 显示本机上次读取的数据。':'')+
+    (old?'旧版有 '+old+' 笔待核对，无法确认所属账号，已保留在本机。':'');
+  if (state.retrySave) {
+    const item = state.retrySave.payload;
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'btn btn--ghost btn--sm';
+    retry.textContent = '重试 ' + item.occurredOn + ' 的 ' + fmtMoney(item.amountCents);
+    retry.disabled = state.saving;
+    retry.onclick = () => saveDraft({ retryOriginal: true });
+    bar.append('设备存储不可用，上一笔未收到回执，请勿关闭页面。', retry);
+  }
   if(n){
+    bar.append('本机暂计，其他成员需等同步完成后才能看到。');
     const retry=document.createElement('button');
     retry.type='button'; retry.className='btn btn--ghost btn--sm';
-    retry.textContent=n+' 笔待同步 · 重试'; retry.onclick=flushOutbox;
+    retry.disabled=flushing || state.saving;
+    retry.textContent=n+' 笔待同步 · '+(flushing?'同步中…':'重试'); retry.onclick=flushOutbox;
     bar.append(retry);
   }
 }
 const looksOffline = (err) =>
-  err instanceof TypeError || /Failed to fetch|NetworkError|Load failed|network/i.test(String(err?.message || ''));
+  err?.code === 'timeout' || err instanceof TypeError || /Failed to fetch|NetworkError|Load failed|network/i.test(String(err?.message || ''));
 
+const ACTIVE_BOOK = 'ledger:active-book';
+const LOCKED = 'signed-out';
+const CACHE_PREFIX = 'ledger:cache:';
+const bookId = (user = state.me) => user ? user.id + ':' + user.householdId : '';
+const requests = new Set();
+let sessionEpoch = 0;
+let cacheEpoch = 0;
 let onUnauthorized = () => {};
 
-async function api(method, path, body) {
-  const init = {
-    method,
-    credentials: 'same-origin',
-    headers: { 'content-type': 'application/json' },
-  };
-  if (body !== undefined) init.body = JSON.stringify(body);
+function activeBook() {
+  if (document.cookie.split('; ').includes('ledgerLocked=1')) return LOCKED;
+  try { return localStorage.getItem(ACTIVE_BOOK) || ''; } catch { return ''; }
+}
 
+function rememberBook(value) {
+  document.cookie = 'ledgerLocked=1; SameSite=Lax; Path=/; Max-Age=' + (value === LOCKED ? 31536000 : 0);
+  try { localStorage.setItem(ACTIVE_BOOK, value); } catch { /* 仍允许在线记账 */ }
+}
+
+function cacheResponse(scope, path, data) {
+  if (!scope || scope === LOCKED) return;
+  try { localStorage.setItem(CACHE_PREFIX + scope + ':' + path, JSON.stringify(data)); } catch { /* 容量不足时只用在线数据 */ }
+}
+
+async function api(method, path, body, { networkOnly = false } = {}) {
+  const epoch = sessionEpoch;
+  const cacheVersion = cacheEpoch;
+  const auth = path.startsWith('/api/auth/');
+  const me = path === '/api/me' && method === 'GET';
+  const scope = me ? activeBook() : bookId();
+  const cacheable = method === 'GET' && !networkOnly && !path.startsWith('/api/household/');
+  const headers = { 'content-type': 'application/json' };
+  if (!auth && !me && state.me) {
+    headers['X-User-Id'] = String(state.me.id);
+    headers['X-Household-Id'] = String(state.me.householdId);
+  }
   const ctrl = new AbortController();
-  init.signal = ctrl.signal;
+  const init = { method, credentials: 'same-origin', cache: 'no-store', headers, signal: ctrl.signal };
+  if (body !== undefined) init.body = JSON.stringify(body);
+  requests.add(ctrl);
   const timer = setTimeout(() => ctrl.abort(), 12000);
 
-  let res;
+  let res, data;
   try {
     res = await fetch(path, init);
+    data = res.ok ? await res.json() : (await res.json().catch(() => null)) || {};
+    if (!data || typeof data !== 'object') throw new SyntaxError('未收到完整回执');
   } catch (err) {
+    if (epoch !== sessionEpoch) throw new Error('已切换账号或账本');
+    if ((!res || res.ok) && cacheable && scope && activeBook() === scope && scope !== LOCKED) {
+      try {
+        const cached = JSON.parse(localStorage.getItem(CACHE_PREFIX + scope + ':' + path));
+        if (cached && (!me || bookId(cached.user) === scope)) return { ...cached, offline: true };
+      } catch { /* 无可用快照 */ }
+    }
+    if (ctrl.signal.aborted || err?.name === 'AbortError' || err instanceof SyntaxError) {
+      throw Object.assign(new Error('未收到完整回执，请检查网络后重试。'), { code: 'timeout' });
+    }
+    throw err;
+  } finally {
     clearTimeout(timer);
-    if (err && err.name === 'AbortError') {
-      const t = new Error('网有点慢，没连上。检查一下网络，再试一次。');
-      t.code = 'timeout';
-      throw t;
-    }
-    // 断网：GET 用缓存顶上，别把人踢回登录页
-    if (method === 'GET') {
-      const cached = localStorage.getItem(`cache:${path}`);
-      if (cached) return JSON.parse(cached);
-    }
-    throw err;
+    requests.delete(ctrl);
   }
-  clearTimeout(timer);
-
-  let data = {};
-  try {
-    data = await res.json();
-  } catch {
-    data = {};
-  }
-
+  if (epoch !== sessionEpoch) throw new Error('已切换账号或账本');
   if (!res.ok) {
-    if (res.status === 401 && !path.startsWith('/api/auth')) {
+    if (res.status === 401 && !auth) {
       onUnauthorized();
-      throw new Error('未登录');
+      throw Object.assign(new Error('未登录'), { status: 401 });
     }
-    let msg = data.message || `请求失败 (${res.status})`;
-    if (res.status === 401 && path.startsWith('/api/auth')) msg = '用户名或密码不对，密码区分大小写。';
+    if (data.error === 'context_changed') {
+      // 其他设备已更换当前账本。保留原队列，重新获取可访问的账本。
+      resetBook();
+      invalidateCache();
+      rememberBook('');
+      void boot();
+    }
+    let msg = data.message || '请求失败 (' + res.status + ')';
+    if (res.status === 401 && auth) msg = '用户名或密码不对，密码区分大小写。';
     else if (res.status === 409 && path.includes('/auth/register')) msg = '这个用户名已经有人用了，换一个。';
-    else if (res.status >= 500) msg = `服务没响应（${res.status}），过一会儿再试。`;
-    const err = new Error(msg);
-    err.status = res.status;
-    err.data = data;
-    throw err;
+    else if (res.status >= 500) msg = '服务没响应（' + res.status + '），过一会儿再试。';
+    throw Object.assign(new Error(msg), { status: res.status, data });
   }
-
-  if (method === 'GET') {
-    try {
-      localStorage.setItem(`cache:${path}`, JSON.stringify(data));
-    } catch {
-      /* ignore */
-    }
-  }
+  if (cacheable && cacheVersion === cacheEpoch) cacheResponse(me ? bookId(data.user) : scope, path, data);
   return data;
 }
 
@@ -267,7 +310,9 @@ const state = {
   scope: 'all', // all | me | <memberId>
   me: null,
   members: [],
+  households: [],
   categories: [],
+  confirmedEntries: [],
   entries: [],
   stats: null,
   entriesLoading: false,
@@ -295,7 +340,8 @@ let toastTimer = null;
 function toast(message, action) {
   const el = $('#toast');
   el.hidden = false;
-  el.innerHTML = `<span>${message}</span>`;
+  el.innerHTML = '<span></span>';
+  el.firstChild.textContent = message;
   if (action) {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -328,11 +374,7 @@ function hideToast() {
 /* ------------------------------------------------------------------ 弹层 */
 
 function openModal(html) {
-  const modal = $('#modal');
-  modal.innerHTML = `<div class="modal__card" role="dialog" aria-modal="true">${html}</div>`;
-  modal.hidden = false;
-  const focusable = $('input, select, button', modal);
-  if (focusable) setTimeout(() => focusable.focus(), 30);
+  showModal(`<div class="modal__card" role="dialog" aria-modal="true">${html}</div>`);
 }
 
 /** 整块替换弹层内容（调用方自己带 .modal__card） */
@@ -366,12 +408,16 @@ function showModal(html, focusSelector) {
 
 /** 清掉指定路径的 GET 缓存，改完资料/换账本后必须调 */
 function invalidateCache(paths) {
-  for (const k of Object.keys(localStorage)) {
-    if (!k.startsWith('cache:')) continue;
-    if (!paths || paths.some((p) => k === `cache:${p}` || k.startsWith(`cache:${p}?`))) {
-      localStorage.removeItem(k);
+  cacheEpoch++;
+  try {
+    const prefix = CACHE_PREFIX + bookId() + ':';
+    for (const k of Object.keys(localStorage)) {
+      if (k.startsWith('cache:/api/')) localStorage.removeItem(k);
+      else if (k.startsWith(CACHE_PREFIX) && (!paths || paths.some(p => k === prefix + p || k.startsWith(prefix + p + '?')))) {
+        localStorage.removeItem(k);
+      }
     }
-  }
+  } catch { /* 浏览器可能禁用了本地存储 */ }
 }
 
 function closeModal() {
@@ -479,17 +525,45 @@ function syncAuthButton() {
   $('#authHint').textContent = editing && !v.ok ? v.reason : '';
 }
 
-function showAuth() {
-  state.me=null; entriesSeq++; statsSeq++;
-  state.entries=[]; state.bin=[]; state.stats=null; state.scope='all';
-  Object.assign(state.draft,{yuan:'',dec:null,note:'',categoryId:null,date:todayYmd()});
-  state.filters={keyword:'',direction:'all',category:'all'};
+function resetBook() {
+  sessionEpoch++;
+  changingBook = false;
+  flushing = false;
+  for (const ctrl of requests) ctrl.abort();
+  requests.clear();
+  entriesSeq++; statsSeq++; binSeq++; pickRequest++;
+  clearInterval(state.inviteTimer);
+  clearOrchard();
+  state.scrollMap.clear();
+  monthAggCache.clear();
+  pick.data = new Map();
+  Object.assign(state, {
+    me: null, members: [], households: [], categories: [], entries: [], confirmedEntries: [],
+    loadedRange: null, rangeEcho: null, entriesLoading: false, statsLoading: false, binLoading: false,
+    listError: '', binError: '', bin: [], stats: null, invite: null, inviteTimer: null,
+    scope: 'all', highlightId: null, saving: false, retrySave: null, offline: false, joinCode: '',
+    range: { kind: 'month', month: monthStr() }, month: monthStr(),
+    filters: { keyword: '', direction: 'all', category: 'all' },
+    draft: { yuan: '', dec: null, note: '', categoryId: null, date: todayYmd(), direction: 'expense' },
+  });
+  hideToast();
   closeModal();
+  closePick({ restoreFocus: false });
+  $('#pop').replaceChildren();
+  $('#view').replaceChildren();
+  paintShell();
+  $('#sideRole').textContent = '—';
   $('#appScreen').hidden = true;
+  document.body.classList.remove('is-app', 'has-savebar');
+}
+
+function showAuth() {
+  resetBook();
   $('#authScreen').hidden = false;
-  document.body.classList.remove('is-app');
-  setAuthMode('login');
+  $('#username').value = '';
+  $('#displayName').value = '';
   $('#password').value = '';
+  setAuthMode('login');
   if (!isTouch() && document.activeElement === document.body) $('#username').focus({ preventScroll: true });
 }
 
@@ -540,6 +614,7 @@ $('#authForm').addEventListener('submit', async (e) => {
 
   try {
     const authHash = await deriveAuthHash(v.username, v.password);
+    if (endingSession) await endingSession;
     if (authMode.mode === 'register') {
       await api('POST', '/api/auth/register', {
         username: v.username,
@@ -549,6 +624,8 @@ $('#authForm').addEventListener('submit', async (e) => {
     } else {
       await api('POST', '/api/auth/login', { username: v.username, authHash });
     }
+    invalidateCache();
+    rememberBook('');
     await boot();
   } catch (err) {
     const status = err.status;
@@ -567,12 +644,41 @@ $('#authForm').addEventListener('submit', async (e) => {
 
 /* ================================================================== 启动 */
 
+let endingSession = null;
+function finishLogout() {
+  if (activeBook() !== LOCKED || endingSession || navigator.onLine === false) return endingSession;
+  endingSession = api('POST', '/api/auth/logout', {})
+    .catch(() => { /* 离线锁会一直保留到主动登录 */ })
+    .finally(() => { endingSession = null; });
+  return endingSession;
+}
+
 async function boot() {
+  if (activeBook() === LOCKED) {
+    showAuth();
+    void finishLogout();
+    return;
+  }
+  let epoch = sessionEpoch;
   try {
-    const [me, cats] = await Promise.all([api('GET', '/api/me'), api('GET', '/api/categories')]);
+    const me = await api('GET', '/api/me');
+    if (epoch !== sessionEpoch || !me.user) return;
+    if (state.me && bookId() !== bookId(me.user)) {
+      resetBook();
+      epoch = sessionEpoch;
+    }
     state.me = me.user;
     state.members = me.members || [];
+    rememberBook(bookId());
+    const [cats, books] = await Promise.all([
+      api('GET', '/api/categories'),
+      api('GET', '/api/households').catch(() => null),
+    ]);
+    if (epoch !== sessionEpoch) return;
+    state.households = books?.households || [];
     state.categories = cats.categories || [];
+    state.offline = !!(me.offline || cats.offline);
+    setupOrchard();
     showApp();
     paintShell();
     if (!state.draft.categoryId) {
@@ -581,16 +687,27 @@ async function boot() {
     }
     setView(state.view, { silent: true });
     await Promise.all([loadEntries(), loadStats()]);
-    flushOutbox();
+    if (epoch === sessionEpoch && navigator.onLine !== false) flushOutbox();
   } catch (err) {
-    // 401 才回登录页；其它错误留在界面上说清楚，别把人踢出去
-    if (err.message === '未登录') return showAuth();
-    if (looksOffline(err)) return showAuth();
-    console.error('[boot]', err);
+    if (epoch !== sessionEpoch) return;
     showAuth();
-    showAuthError(err.message || '加载失败，刷新一下再试');
+    if (err.status !== 401) showAuthError(looksOffline(err) ? '网络不通，暂时无法打开账本' : err.message || '账本加载失败，请重试');
   }
 }
+
+// 共用浏览器中的其他标签页和后退缓存，也必须立即收起旧账本。
+window.addEventListener('storage', (event) => {
+  if (event.key === ACTIVE_BOOK && event.newValue !== bookId() && (state.me || event.newValue === LOCKED)) showAuth();
+  else if (state.me && event.key === boxKey()) loadEntries();
+});
+window.addEventListener('pagehide', (event) => {
+  if (event.persisted && state.me) $('#appScreen').hidden = true;
+});
+window.addEventListener('pageshow', (event) => {
+  if (!event.persisted || !state.me) return;
+  if (activeBook() !== bookId()) showAuth();
+  else showApp();
+});
 
 /* ------------------------------------------------------------ 头像 */
 
@@ -613,7 +730,7 @@ function avatarNode(value, name, cls = 'avatar', id = '') {
     // 额外加一个固定修饰类 av-img：cls 是变的（avatar / profile__avatar），
     // 只拼 `${cls}--img` 会生成 profile__avatar--img，而 CSS 里没有这条规则，
     // 图片就按原始尺寸画出来，撑破 46px 的圆框。
-    return `<span class="${cls} ${cls}--img av-img"${idAttr}><img src="${v}" alt="" loading="lazy" /></span>`;
+    return `<span class="${cls} ${cls}--img av-img"${idAttr}><img src="${escapeAttr(v)}" alt="" loading="lazy" /></span>`;
   }
   if (v.startsWith('emoji:')) {
     const key = v.slice(6);
@@ -651,9 +768,10 @@ function paintScope() {
 
 function setView(name, { silent = false } = {}) {
   if (!silent && name !== state.view) state.scrollMap.set(state.view, window.scrollY);
+  orchard.navigation(name);
   state.view = name;
   $('#appScreen').dataset.page = name;
-  $('#pageTitle').textContent = { add:'记一笔', list:'账单明细', stats:'收支统计', me:'我的家庭' }[name];
+  $('#pageTitle').textContent = { home:'总览', add:'记一笔', list:'账单明细', stats:'收支统计', me:'我的家庭' }[name];
   if (name === 'me' && !state.binLoading && !state.bin.length) loadBin();
   $$('.nav__item').forEach((b) => {
     const on = b.dataset.view === name;
@@ -813,9 +931,10 @@ async function loadPickMonth(month) {
   renderPick();
   try {
     const q = new URLSearchParams({ month, member: state.scope });
-    const data = await api('GET', `/api/entries?${q}`);
+    const data = await api('GET', `/api/entries?${q}&all=1`);
     const map = new Map();
-    (data.entries || []).forEach((e) => {
+    const entries = data.entries || [];
+    [...entries, ...pendingEntries({ kind: 'month', month }, entries)].forEach((e) => {
       const cur = map.get(e.occurred_on) || { expense: 0, income: 0, count: 0 };
       if (e.direction === 'expense') cur.expense += e.amount_cents;
       else cur.income += e.amount_cents;
@@ -1063,22 +1182,55 @@ $('#scopeToggle').addEventListener('click', () => {
 
 /* ================================================================== 数据 */
 
+function pendingEntries(range = state.range, confirmed = state.confirmedEntries) {
+  if (!state.me || (scopedMemberId() && String(state.scope) !== String(state.me.id))) return [];
+  const { from, to } = rangeBounds(range);
+  const seen = new Set(confirmed.map(row => row.client_uuid));
+  return readOutbox().filter(p => {
+    if (p.occurredOn < from || p.occurredOn > to || !p.clientUuid || seen.has(p.clientUuid)) return false;
+    seen.add(p.clientUuid);
+    return true;
+  }).map(p => ({
+    pending: true, id: 'pending-' + p.clientUuid, client_uuid: p.clientUuid, created_by: state.me.id,
+    amount_cents: p.amountCents, direction: p.direction, occurred_on: p.occurredOn,
+    note: p.note, category_id: p.categoryId, author_name: state.me.displayName,
+    category_name: state.categories.find(c => String(c.id) === String(p.categoryId))?.name || '历史分类',
+  }));
+}
+
+function mergeEntries() {
+  state.entries = [...pendingEntries(), ...state.confirmedEntries]
+    .sort((a, b) => b.occurred_on.localeCompare(a.occurred_on));
+}
+
+function isIncomplete(data) {
+  return !Array.isArray(data.entries) || data.complete === false || (data.complete !== true && data.entries.length >= 500) ||
+    (data.total != null && data.total !== data.entries.length);
+}
+
 let entriesSeq = 0;
 async function loadEntries() {
+  if (!state.me) return;
   monthAggCache.clear();
   const seq = (entriesSeq += 1);
   const rangeKey=String(queryFor());
-  if(state.loadedRange!==rangeKey){state.entries=[];state.rangeEcho=null}
+  if(state.loadedRange!==rangeKey){state.confirmedEntries=[];state.rangeEcho=null}
+  mergeEntries();
   state.entriesLoading = true;
   state.listError = '';
   render();
   try {
-    const data = await api('GET', `/api/entries?${queryFor()}`);
+    const data = await api('GET', `/api/entries?${rangeKey}&all=1`);
     if (seq !== entriesSeq) return;
-    state.loadedRange=rangeKey; state.entries = data.entries || [];
+    state.loadedRange=rangeKey;
+    state.confirmedEntries = data.entries || [];
+    state.offline = !!data.offline;
+    mergeEntries();
+    if (isIncomplete(data)) state.listError = '当前服务仅返回部分明细，合计只含已读取记录。请缩短日期范围再导出。';
     state.rangeEcho = data.range || null;
   } catch (err) {
     if (seq !== entriesSeq) return;
+    state.offline = looksOffline(err);
     state.listError = looksOffline(err) ? state.entries.length?'网络不通，显示上次读取的明细':'网络不通，暂时无法读取明细' : err.message;
   } finally {
     if (seq === entriesSeq) {
@@ -1091,6 +1243,8 @@ async function loadEntries() {
 
 let statsSeq = 0;
 async function loadStats() {
+  if (!state.me) return;
+  orchard.refresh();
   const seq = (statsSeq += 1);
   state.stats=null;
   state.statsLoading = true;
@@ -1117,11 +1271,11 @@ const filterActive = () =>
   state.filters.direction !== 'all' ||
   state.filters.category !== 'all';
 
-function filteredEntries() {
-  const kw = state.filters.keyword.trim().toLowerCase();
-  return state.entries.filter((e) => {
-    if (state.filters.direction !== 'all' && e.direction !== state.filters.direction) return false;
-    if (state.filters.category !== 'all' && String(e.category_id) !== String(state.filters.category)) return false;
+function filteredEntries(entries = state.entries, filters = state.filters) {
+  const kw = filters.keyword.trim().toLowerCase();
+  return entries.filter((e) => {
+    if (filters.direction !== 'all' && e.direction !== filters.direction) return false;
+    if (filters.category !== 'all' && String(e.category_id) !== String(filters.category)) return false;
     if (kw) {
       const hay = `${e.note || ''} ${e.category_name} ${e.author_name}`.toLowerCase();
       if (!hay.includes(kw) && !e.occurred_on.includes(kw) && (e.amount_cents/100).toFixed(2)!==Number(kw).toFixed(2)) return false;
@@ -1141,7 +1295,7 @@ function render() {
   document.body.classList.toggle('has-savebar', state.view === 'add');
   if (!view) return;
   try {
-    const html = state.view === 'add' ? renderAdd() : state.view === 'list' ? renderList() : state.view === 'stats' ? renderStats() : renderMe();
+    const html = state.view === 'home' ? orchard.home() : state.view === 'add' ? renderAdd() : state.view === 'list' ? renderList() : state.view === 'stats' ? renderStats() : renderMe();
     view.classList.toggle('view--add', state.view === 'add');
     view.innerHTML = '<div id="pendingNotice" role="status" hidden></div>'+html;
     syncNotice();
@@ -1305,7 +1459,7 @@ function renderList() {
 
   return `
     ${dayHead}
-    ${state.entries.length>=500?'<p class="limit">已达到 500 笔显示上限，以下合计和导出仅含已加载明细。请缩短日期范围。</p>':''}
+    ${rows.some(e => e.pending) ? '<p class="hint">本机暂计，含 ' + rows.filter(e => e.pending).length + ' 笔待同步。导出仅包含已确认记录。</p>' : ''}
     <div class="summary">
       <button type="button" class="summary__cell" data-jump="expense">
         <span class="summary__label">${periodLabel}支出</span>
@@ -1333,7 +1487,7 @@ function renderList() {
         </span>
         <select class="select" id="filterMember" aria-label="成员">
           ${memberOptions
-            .map((o) => `<option value="${o.value}" ${state.scope === o.value ? 'selected' : ''}>${o.label}</option>`)
+            .map((o) => `<option value="${escapeAttr(o.value)}" ${state.scope === o.value ? 'selected' : ''}>${escapeAttr(o.label)}</option>`)
             .join('')}
         </select>
       </div>
@@ -1349,14 +1503,14 @@ function renderList() {
         </select>
         <select class="select" id="filterCategory" aria-label="分类">
           ${catOptions
-            .map((o) => `<option value="${o.value}" ${state.filters.category === o.value ? 'selected' : ''}>${o.label}</option>`)
+            .map((o) => `<option value="${escapeAttr(o.value)}" ${state.filters.category === o.value ? 'selected' : ''}>${escapeAttr(o.label)}</option>`)
             .join('')}
         </select>
         ${filterActive() ? '<button type="button" class="btn btn--ghost btn--sm" id="clearFilters">清空筛选</button>' : ''}
       </div>
     </div>
 
-    ${state.listError ? `<p class="hint">${state.listError}</p>` : ''}
+    ${state.listError ? `<p class="hint">${escapeAttr(state.listError)}</p>` : ''}
     ${state.entriesLoading && !rows.length ? '<p class="loading">正在读取这个月的账目…</p>' : ''}
     ${!state.entriesLoading && !rows.length ? emptyBlock() : ''}
     ${rows.length ? groupRows(rows) : ''}
@@ -1409,7 +1563,7 @@ function groupRows(rows) {
                 <span class="row__icon ${e.direction === 'income' ? 'row__icon--income' : ''}">${catIcon(e.category_name)}</span>
                 <span class="row__main">
                   <span class="row__title">${escapeAttr(e.note || e.category_name)}</span>
-                  <span class="row__sub">${e.note ? `${e.category_name} · ${escapeAttr(e.author_name || '')}` : escapeAttr(e.author_name || '')}</span>
+                  <span class="row__sub">${e.pending ? '待同步 · ' : ''}${e.note ? `${escapeAttr(e.category_name)} · ` : ''}${escapeAttr(e.author_name || '')}</span>
                 </span>
                 <span class="row__amount ${e.direction === 'income' ? 'row__amount--income' : ''}">
                   ${e.direction === 'income' ? '+' : '−'}${fmtMoney(e.amount_cents, { symbol: false })}
@@ -1478,13 +1632,14 @@ function renderStats() {
   const memberList = [...members.values()].sort((a, b) => b.expense - a.expense);
 
   return `
+    ${pendingEntries().length ? '<p class="limit">统计仅含已同步记录，待同步金额请到总览查看。</p>' : ''}
     <div class="summary">
-      <button type="button" class="summary__cell" data-jump="list">
+      <button type="button" class="summary__cell" data-jump="expense">
         <span class="summary__label">${rangeNameCN()}支出</span>
         <span class="summary__value">${fmtMoney(total.expense)}</span>
         <span class="summary__hint">${counts('expense')} 笔</span>
       </button>
-      <button type="button" class="summary__cell" data-jump="list">
+      <button type="button" class="summary__cell" data-jump="income">
         <span class="summary__label">${rangeNameCN()}收入</span>
         <span class="summary__value summary__value--income">${fmtMoney(total.income)}</span>
         <span class="summary__hint">${counts('income')} 笔</span>
@@ -1505,6 +1660,7 @@ function renderStats() {
             <button type="button" class="btn btn--primary btn--sm" data-goto="add">记一笔</button>
           </div>`
         : `
+        ${orchard.insight()}
         <h3 class="section-title">支出趋势 <small>${unit === 'day' ? '按日' : unit === 'month' ? '按月' : '按年'}</small></h3>
         <div class="sparkbox">
           <div class="spark">${dayBars}</div>
@@ -1522,11 +1678,11 @@ function renderStats() {
             ? `<div class="bars">
                 ${cats
                   .map(
-                    (c) => `<div class="bar">
-                      <span class="bar__name">${catIcon(c.name)}<span>${c.name}</span></span>
+                    (c) => `<button type="button" data-spending="${escapeAttr(c.id)}" class="bar">
+                      <span class="bar__name">${catIcon(c.name)}<span>${escapeAttr(c.name)}</span></span>
                       <span class="bar__track"><span class="bar__fill" style="width:${(c.cents / catTotal) * 100}%"></span></span>
                       <span class="bar__value">${fmtMoney(c.cents)} · ${Math.round((c.cents / catTotal) * 100)}%</span>
-                    </div>`,
+                    </button>`,
                   )
                   .join('')}
               </div>`
@@ -1580,6 +1736,24 @@ function renderMe() {
     </div>
 
     <div class="panel">
+      <div class="panel__title">我的账本</div>
+      <p class="panel__desc">每本账独立保存。想和家人从头开始，可新建空白账本再邀请。</p>
+      <div class="memlist">${state.households.map(h => `
+        <div class="memrow">
+          <span style="flex:1;min-width:0">
+            <span class="memrow__name">${escapeAttr(h.name)}</span>
+            <span class="memrow__meta">${h.memberCount === 1 ? '个人账本' : h.memberCount + ' 人共享'} · ${h.role === 'owner' ? '创建者' : '成员'}</span>
+          </span>
+          ${String(h.id) === String(me.householdId) ? '<span class="muted">当前账本</span>' :
+            `<button type="button" class="btn btn--ghost btn--sm" data-switch-book="${escapeAttr(h.id)}">切换</button>`}
+        </div>`).join('') || '<p class="hint">暂时无法读取账本列表，请联网刷新。</p>'}</div>
+      <div class="stack">
+        <button type="button" class="btn btn--ghost btn--sm" id="newHousehold">新建账本</button>
+        <button type="button" class="btn btn--ghost btn--sm" id="refreshHouseholds">刷新家庭</button>
+      </div>
+    </div>
+    ${orchard.settings()}
+    <div class="panel">
       <div class="panel__title">外观</div>
       <div class="appearance" role="group" aria-label="界面外观">
         ${Object.entries(appearanceNames).map(([key,label]) => `<button type="button" data-appearance-choice="${key}" aria-pressed="${root.dataset.appearance === key}">${label}</button>`).join('')}
@@ -1587,7 +1761,7 @@ function renderMe() {
     </div>
     <div class="panel">
       <div class="panel__title">账本成员 <span class="muted">${state.members.length} 人</span></div>
-      <p class="panel__desc">家庭成员可以查看这本账的所有记录。</p>
+      <p class="panel__desc">成员能看全部共享记录，只能修改自己的账。创建者可设置预算、邀请家人，并在填写原因后代为修改。</p>
       <div class="memlist">
         ${state.members
           .map(
@@ -1617,10 +1791,10 @@ function renderMe() {
       </div>
     </div>
 
-    <div class="panel">
+    ${isOwner ? `<div class="panel">
       <div class="panel__title">邀请家人</div>
-      <p class="panel__desc">${isOwner ? '生成一个邀请码，10 分钟内有效。' : '账本创建者可以生成邀请码；你也可以用别人的码加入另一本账。'}</p>
-      <div class="invite-code" id="inviteCode" title="点击复制">${state.invite ? state.invite.code : ''}</div>
+      <p class="panel__desc">新成员可以查看「${escapeAttr(me.householdName)}」的全部历史。邀请码 10 分钟内有效，只能用一次。</p>
+      <div class="invite-code" id="inviteCode" title="点击复制">${state.invite ? escapeAttr(state.invite.code) : ''}</div>
       ${
         state.invite
           ? `<p class="muted" id="inviteHint">还剩 ${state.invite.left} 秒失效${state.invite.copied ? ' · 已复制' : ' · 点数字可复制'}</p>`
@@ -1628,15 +1802,16 @@ function renderMe() {
       }
       <div class="stack">
         <button type="button" class="btn btn--primary btn--sm" id="genInvite">${state.invite ? '换一个邀请码' : '生成邀请码'}</button>
+        ${state.invite ? '<button type="button" class="btn btn--ghost btn--sm" id="revokeInvite">撤销邀请码</button>' : ''}
       </div>
-    </div>
+    </div>` : ''}
 
     <div class="panel">
       <div class="panel__title">加入家庭</div>
-      <p class="panel__desc">输入对方给的 6 位码，就会加入对方那本账。</p>
+      <p class="panel__desc">输入 6 位邀请码，核对邀请人和家庭后再加入。原有账本会保留。</p>
       <div class="invite-row">
-        <input class="input" id="joinCode" placeholder="6 位邀请码" maxlength="6" autocapitalize="characters" />
-        <button type="button" class="btn btn--ghost btn--sm" id="joinHousehold">加入</button>
+        <input class="input" id="joinCode" aria-label="邀请码" placeholder="6 位邀请码" maxlength="6" autocapitalize="characters" value="${escapeAttr(state.joinCode)}" />
+        <button type="button" class="btn btn--ghost btn--sm" id="joinHousehold">核对邀请</button>
       </div>
     </div>
 
@@ -1644,12 +1819,10 @@ function renderMe() {
       <div class="panel__title">退出家庭</div>
       <p class="panel__desc">${
         state.members.length > 1
-          ? isOwner
-            ? '你是这个账本的创建者。退出会把创建者身份转给最早加入的家人，你的账目会留在原账本里。'
-            : '退出后这个账本里的账你就看不到了。你自己的账会跟着你走。'
-          : '这个账本只有你一个人。退出会给你换一个新的空账本，<b>原来的账目和分类会一起搬过去</b>，不会丢。'
+          ? '退出后不能再查看这本账。你记下的共享记录和作者信息仍会保留，其他账本不受影响。'
+          : '目前只有你一人，原账本会保留。你可以新建账本或切换到其他账本。'
       }</p>
-      <button type="button" class="btn btn--danger btn--sm" data-leave-household>退出家庭</button>
+      ${state.members.length > 1 ? '<button type="button" class="btn btn--danger btn--sm" data-leave-household>退出家庭</button>' : ''}
     </div>
 
     <div class="panel">
@@ -1660,7 +1833,8 @@ function renderMe() {
 
     <div class="panel">
       <div class="panel__title">回收站 <span class="muted">${state.bin.length ? `${state.bin.length} 条` : ''}</span></div>
-      <p class="panel__desc">删掉的账会留在这里，想恢复随时点一下。</p>
+      <p class="panel__desc">点记录可查看变更历史。${isOwner ? '代家人恢复时需说明原因。' : '你可以恢复自己记的账。'}</p>
+      ${state.binError ? `<p class="hint">${escapeAttr(state.binError)}</p>` : ''}
       ${
         state.binLoading
           ? '<p class="hint">正在读回收站…</p>'
@@ -1669,16 +1843,16 @@ function renderMe() {
                 .map(
                   (e) => `<div class="binrow">
                     <span class="row__icon">${catIcon(e.category_name)}</span>
-                    <span class="binrow__main">
+                    <button type="button" class="binrow__main" data-history="${e.id}" title="查看历史">
                       <span class="row__title">${escapeAttr(e.note || e.category_name)}</span>
                       <span class="row__sub">${escapeAttr(e.occurred_on)} · ${escapeAttr(e.author_name || '')}</span>
-                    </span>
-                    <span class="row__amount">−${fmtMoney(e.amount_cents, { symbol: false })}</span>
-                    <button type="button" class="btn btn--ghost btn--sm" data-restore="${e.id}">恢复</button>
+                    </button>
+                    <span class="row__amount">${e.direction === 'income' ? '+' : '−'}${fmtMoney(e.amount_cents, { symbol: false })}</span>
+                    ${canChange(e) ? `<button type="button" class="btn btn--ghost btn--sm" data-restore="${e.id}">恢复</button>` : ''}
                   </div>`,
                 )
                 .join('')}</div>`
-            : '<p class="hint">回收站是空的。</p>'
+            : state.binError ? '' : '<p class="hint">回收站是空的。</p>'
       }
     </div>
   `;
@@ -1686,15 +1860,59 @@ function renderMe() {
 
 /* ================================================================== 交互 */
 
-function downloadRows(){
-  const rows=filteredEntries().map(e=>[e.occurred_on,e.direction==='income'?'收入':'支出',(e.amount_cents/100).toFixed(2),e.category_name,e.author_name,e.note]);
+async function downloadRows() {
+  const epoch = sessionEpoch;
+  const filters = { ...state.filters };
+  const range = rangeBounds(state.range);
+  const labels = [
+    state.me.householdName,
+    $('#filterMember')?.selectedOptions[0]?.textContent,
+    $('#filterDirection')?.selectedOptions[0]?.textContent,
+    $('#filterCategory')?.selectedOptions[0]?.textContent,
+    filters.keyword.trim() && '搜索「' + filters.keyword.trim() + '」',
+  ].filter(Boolean).join(' · ');
+  const path = '/api/entries?' + queryFor() + '&all=1';
+  showModal(`<div class="modal__card" role="dialog" aria-modal="true" aria-label="核对导出">
+    <div class="modal__title">核对导出</div>
+    <div class="modal__note">
+      <p>${range.from} 至 ${range.to}</p>
+      <p>${escapeAttr(labels)}</p>
+      <p>仅导出发起时已确认的记录，不含本机待同步记录。</p>
+      <p id="exportSummary" role="status">正在核对完整明细…</p>
+    </div>
+    <div class="modal__actions">
+      <button type="button" class="btn btn--ghost" data-close>取消</button>
+      <button type="button" class="btn btn--primary" id="exportConfirm" disabled>保存 CSV</button>
+    </div>
+  </div>`);
+  const confirm = $('#exportConfirm'), summary = $('#exportSummary');
+  try {
+    const data = await api('GET', path, undefined, { networkOnly: true });
+    if (epoch !== sessionEpoch || !confirm.isConnected) return;
+    if (isIncomplete(data)) throw new Error('未取得完整明细，已暂停导出。请缩短日期范围再试。');
+    const snapshot = filteredEntries(data.entries, filters);
+    summary.textContent = '已确认 ' + snapshot.length + ' 笔 · 支出 ' + fmtMoney(sumOf(snapshot, 'expense')) +
+      ' · 收入 ' + fmtMoney(sumOf(snapshot, 'income'));
+    confirm.disabled = !snapshot.length;
+    confirm.onclick = () => {
+      if (epoch !== sessionEpoch) return;
+      saveCsv(snapshot, range);
+      closeModal();
+    };
+  } catch (err) {
+    summary.textContent = looksOffline(err) ? '需要联网核对已确认记录，请联网后再导出。' : err.message;
+  }
+}
+
+function saveCsv(entries, range) {
+  const rows=entries.map(e=>[e.occurred_on,e.direction==='income'?'收入':'支出',(e.amount_cents/100).toFixed(2),e.category_name,e.author_name,e.note]);
   const quote=value=>{
     let t=String(value??'');
     if(/^\s*[=+@-]/.test(t))t="'"+t;
     return '"'+t.replaceAll('"','""')+'"';
   };
   const csv=[['日期','收支','金额（元）','分类','成员','备注'],...rows].map(r=>r.map(quote).join(',')).join('\r\n');
-  const a=document.createElement('a'),range=rangeBounds(state.range);
+  const a=document.createElement('a');
   a.href=URL.createObjectURL(new Blob(['\uFEFF',csv],{type:'text/csv;charset=utf-8'}));
   a.download='家庭明细_'+range.from+'_'+range.to+'.csv';a.click();
   setTimeout(()=>URL.revokeObjectURL(a.href),30000);
@@ -1794,19 +2012,10 @@ function bindView() {
   if (leaveBtn) leaveBtn.addEventListener('click', openLeaveDialog);
 
   $$('[data-restore]', view).forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      btn.disabled = true;
-      try {
-        await api('POST', `/api/entries/${btn.dataset.restore}/restore`);
-        toast('已恢复');
-        loadBin();
-        loadEntries();
-        loadStats();
-      } catch (err) {
-        btn.disabled = false;
-        toast(err.message || '恢复失败');
-      }
-    });
+    btn.addEventListener('click', () => openChange(state.bin.find(e => String(e.id) === btn.dataset.restore), 'restore'));
+  });
+  $$('[data-history]', view).forEach((btn) => {
+    btn.addEventListener('click', () => openHistory(btn.dataset.history));
   });
 
   /* 明细 */
@@ -1880,11 +2089,18 @@ function bindView() {
   });
   const gen = $('#genInvite', view);
   if (gen) gen.addEventListener('click', generateInvite);
+  $('#revokeInvite', view)?.addEventListener('click', revokeInvite);
+  $('#newHousehold', view)?.addEventListener('click', createBook);
+  $('#refreshHouseholds', view)?.addEventListener('click', refreshBooks);
+  $$('[data-switch-book]', view).forEach(btn => {
+    btn.addEventListener('click', () => switchBook(btn.dataset.switchBook));
+  });
   const codeEl = $('#inviteCode', view);
   if (codeEl && state.invite) {
     codeEl.addEventListener('click', () => copyInvite());
   }
   const join = $('#joinHousehold', view);
+  $('#joinCode', view)?.addEventListener('input', ev => { state.joinCode = ev.target.value; });
   if (join) join.addEventListener('click', joinHousehold);
   const logout = $('#logoutBtn', view);
   if (logout) logout.addEventListener('click', doLogout);
@@ -2001,20 +2217,37 @@ function pressKey(key) {
 
 /* -------------------------------------------------------------- 保存一笔 */
 
-async function saveDraft() {
-  if (state.saving) return;
+function removePending(key, uuid) {
+  return writeOutbox(readOutbox(key).filter(p => p.clientUuid !== uuid), key);
+}
+
+function invalidateEntries() {
+  invalidateCache(['/api/entries', '/api/stats', '/api/entries/deleted', '/api/households']);
+  monthAggCache.clear();
+}
+
+async function postEntry(payload) {
+  const data = await api('POST', '/api/entries', payload);
+  if (!data.entry?.id) throw Object.assign(new Error('未收到完整回执'), { code: 'timeout' });
+  return data.entry;
+}
+
+async function saveDraft({ retryOriginal = false } = {}) {
+  if (!state.me || state.saving || changingBook) return;
   const d = state.draft;
   const cents = draftCents();
-  if (!cents) {
-    markSaveError('金额要大于 0，先按数字键输入');
-    return;
+  if (!state.retrySave && !cents) return markSaveError('金额要大于 0，先按数字键输入');
+  if (!state.retrySave && !d.categoryId) return markSaveError('选一个分类再保存');
+  const key = boxKey(), epoch = sessionEpoch;
+  const draft = state.retrySave?.draft || JSON.stringify(d);
+  // 首次发送前持久化编号。用户主动再记一笔时，即使内容相同也会生成新编号。
+  const payload = state.retrySave?.payload || {
+    amountCents: cents, direction: d.direction, categoryId: String(d.categoryId),
+    note: d.note.trim(), occurredOn: d.date, clientUuid: crypto.randomUUID(),
+  };
+  if (!retryOriginal && state.retrySave && draft !== JSON.stringify(d)) {
+    return markSaveError('上次保存未收到回执，请先点上方的重试按钮。');
   }
-  if (!d.categoryId) {
-    markSaveError('选一个分类再保存');
-    return;
-  }
-
-  const owner=boxKey();
   state.saving = true;
   const btn = $('#saveEntry');
   if (btn) {
@@ -2022,65 +2255,72 @@ async function saveDraft() {
     btn.disabled = true;
   }
 
-  const payload = {
-    amountCents: cents,
-    direction: d.direction,
-    categoryId: String(d.categoryId),
-    note: d.note.trim(),
-    occurredOn: d.date,
-    clientUuid: crypto.randomUUID(),
-  };
-
+  const queued = enqueueEntry(key, payload);
+  let entry;
   try {
-    const data = await api('POST', '/api/entries', payload);
-    const entry = data.entry || {};
-    const sign = d.direction === 'income' ? '+' : '−';
-    const label = `${sign}${fmtMoney(payload.amountCents)}`;
-    state.draft.yuan = '';
-    state.draft.dec = null;
-    state.draft.note = '';
-    state.saving = false;
-    state.highlightId = entry.id || null;
-    setTimeout(() => {
-      if (state.highlightId === (entry.id || null)) {
-        state.highlightId = null;
-      }
-    }, 1600);
-    render();
-    loadEntries();
-    loadStats();
-    toast(`已记 ${label}`, entry.id
-      ? {
-          label: '撤销',
-          run: async () => {
-            try {
-              await api('DELETE', `/api/entries/${entry.id}`);
-              loadEntries();
-              loadStats();
-              toast('已撤销');
-            } catch {
-              toast('撤销失败，去明细里删');
-            }
-          },
-        }
-      : null);
+    entry = await postEntry(payload);
+    if (epoch !== sessionEpoch) return;
+    if (queued) removePending(key, payload.clientUuid);
+    invalidateEntries();
   } catch (err) {
+    if (epoch !== sessionEpoch) return;
     state.saving = false;
-    if (looksOffline(err)) {
-      if (!owner || !writeOutbox([...readOutbox(owner),payload],owner)) {
-        render(); toast('设备存储不可用，未保存，请保留输入并联网重试'); return;
-      }
-      if(owner!==boxKey()) return;
-      state.draft.yuan = '';
-      state.draft.dec = null;
-      state.draft.note = '';
+    if (!looksOffline(err) && !(err.status >= 500 || err.status === 408 || err.status === 429)) {
+      if (queued) removePending(key, payload.clientUuid);
+      state.retrySave = null;
       render();
-      toast('网络不通，已先存在这台设备上，联网后自动上传');
-    } else {
+      toast(err.message || '保存失败，请重试');
+      return;
+    }
+    if (!queued) {
+      state.retrySave = { payload, draft };
       render();
-      toast(err.message || '保存失败，再试一次');
+      markSaveError('设备存储不可用，未收到回执。请保留输入并联网重试。');
+      return;
     }
   }
+  state.retrySave = null;
+  state.saving = false;
+  if (draft === JSON.stringify(state.draft)) {
+    Object.assign(state.draft, { yuan: '', dec: null, note: '' });
+    afterOrchardSave(payload);
+  }
+  if (!entry) {
+    if (state.loadedRange !== String(queryFor())) {
+      loadEntries();
+      loadStats();
+    } else {
+      mergeEntries();
+      monthAggCache.clear();
+      render();
+    }
+    toast('已存在本机，待同步。可点重试，联网后也会自动上传。');
+    return;
+  }
+
+  state.highlightId = entry.id;
+  setTimeout(() => {
+    if (state.highlightId === entry.id) state.highlightId = null;
+  }, 1600);
+  loadEntries();
+  loadStats();
+  const label = (payload.direction === 'income' ? '+' : '−') + fmtMoney(payload.amountCents);
+  toast('已记 ' + label, {
+    label: '撤销',
+    run: async () => {
+      if (epoch !== sessionEpoch) return;
+      try {
+        await api('DELETE', '/api/entries/' + entry.id, { version: entry.version });
+        invalidateEntries();
+        loadEntries();
+        loadStats();
+        loadBin();
+        toast('已撤销');
+      } catch (err) {
+        if (epoch === sessionEpoch) toast(err.status === 409 ? '这笔记录已更新，请在明细中核对。' : '撤销失败，请在明细中重试。');
+      }
+    },
+  });
 }
 
 /* -------------------------------------------------------- 保存的错误提示 */
@@ -2100,17 +2340,24 @@ function markSaveError(msg) {
 }
 
 /** 取回收站列表 */
+let binSeq = 0;
 async function loadBin() {
+  const seq = ++binSeq;
   state.binLoading = true;
+  state.binError = '';
   if (state.view === 'me') render();
   try {
     const data = await api('GET', '/api/entries/deleted');
+    if (seq !== binSeq) return;
     state.bin = data.entries || [];
+    if (data.offline) state.binError = '离线查看上次读取的回收站';
   } catch {
-    state.bin = [];
+    if (seq === binSeq) state.binError = '暂时无法读取回收站，请联网后重试。';
   } finally {
-    state.binLoading = false;
-    if (state.view === 'me') render();
+    if (seq === binSeq) {
+      state.binLoading = false;
+      if (state.view === 'me') render();
+    }
   }
 }
 
@@ -2118,157 +2365,236 @@ async function loadBin() {
 
 let flushing = false;
 async function flushOutbox() {
-  const key=boxKey();
-  if (!key || flushing) return;
-  flushing=true;
-  let done=0;
+  const key = boxKey(), epoch = sessionEpoch;
+  if (!key || flushing || state.saving || changingBook || !readOutbox(key).length) return;
+  flushing = true;
+  syncNotice();
+  let done = 0;
+  let problem = '';
   try {
-    for(const item of readOutbox(key)){
-      if(key!==boxKey()) break;
+    for (const item of readOutbox(key)) {
+      if (epoch !== sessionEpoch || key !== boxKey()) return;
       try {
-        await api('POST','/api/entries',item);
-        if(!writeOutbox(readOutbox(key).filter(x=>x.clientUuid!==item.clientUuid),key)) break;
+        await postEntry(item);
+        if (epoch !== sessionEpoch || !removePending(key, item.clientUuid)) break;
         done++;
-      } catch(err) { if(looksOffline(err)||err.status===401) break; }
+      } catch (err) {
+        problem = looksOffline(err) ? '网络不通' : err.message;
+        if (looksOffline(err) || err.status === 401 || err.status >= 500) break;
+      }
     }
-  } finally { flushing=false; syncNotice(); }
-  if(key!==boxKey())return;
-  if(done){toast('已同步 '+done+' 笔');loadEntries();loadStats()}
-  else if(readOutbox(key).length)toast('同步未完成，账目仍保存在本机');
+  } finally {
+    if (epoch === sessionEpoch) {
+      flushing = false;
+      syncNotice();
+    }
+  }
+  if (epoch !== sessionEpoch) return;
+  if (done) {
+    invalidateEntries();
+    loadEntries();
+    loadStats();
+  }
+  if (readOutbox(key).length) toast((problem ? problem + '。' : '') + '同步未完成，账目仍保存在本机。');
+  else toast('已同步 ' + done + ' 笔');
 }
 
-window.addEventListener('online', flushOutbox);
+window.addEventListener('online', () => {
+  if (activeBook() === LOCKED) return void finishLogout();
+  if (!state.me) return;
+  if (readOutbox().length) flushOutbox();
+  else { loadEntries(); loadStats(); }
+});
+window.addEventListener('offline', () => {
+  if (state.me) { state.offline = true; syncNotice(); }
+});
+window.addEventListener('beforeunload', event => {
+  if (!state.retrySave) return;
+  event.preventDefault();
+  event.returnValue = true;
+});
 
 /* -------------------------------------------------------------- 条目弹层 */
 
+const ownEntry = e => !!state.me && String(e.created_by) === String(state.me.id);
+const canChange = e => !!e && !e.pending && (ownEntry(e) || state.me?.role === 'owner');
+
 function openEntry(id) {
-  const e = state.entries.find((x) => String(x.id) === String(id));
+  const e = state.entries.find(x => String(x.id) === String(id));
   if (!e) return;
   const sign = e.direction === 'income' ? '+' : '−';
   openModal(`
     <div class="modal__title">${escapeAttr(e.note || e.category_name)}</div>
     <div class="modal__amount">${sign}${fmtMoney(e.amount_cents)}</div>
-    <div class="modal__meta">${catIcon(e.category_name)}<span>${e.category_name} · ${e.occurred_on} · ${escapeAttr(e.author_name || '')}</span></div>
-
+    <div class="modal__meta">${catIcon(e.category_name)}<span>${escapeAttr(e.category_name)} · ${e.occurred_on} · ${escapeAttr(e.author_name || '')}</span></div>
+    ${e.pending ? `<p class="modal__note">待同步，已保存在本机。收到确认后可修改或删除。</p>
+      <div class="modal__actions"><button type="button" class="btn btn--ghost" data-act="retry">重试同步</button></div>` : `
+      ${canChange(e) ? `<div class="modal__actions">
+        <button type="button" class="btn btn--danger" data-act="delete">删除</button>
+        <button type="button" class="btn btn--ghost" data-act="edit">改一下</button>
+      </div>` : '<p class="modal__note">家庭成员只能修改、删除或恢复自己记的账。</p>'}
+      <div class="modal__actions">
+        <button type="button" class="btn btn--ghost" data-act="history">查看历史</button>
+        <button type="button" class="btn btn--ghost" data-act="repeat">再记一笔</button>
+      </div>`}
     <div class="modal__actions">
-      <button type="button" class="btn btn--danger" data-act="delete">删除</button>
-      <button type="button" class="btn btn--ghost" data-act="edit">改一下</button>
-    </div>
-    <div class="modal__actions" style="margin-top:8px">
-      <button type="button" class="btn btn--primary" data-act="close">好</button>
+      <button type="button" class="btn btn--primary" data-act="close" data-close>好</button>
     </div>
   `);
-
-  const modal = $('#modal');
-  $('[data-act="close"]', modal).addEventListener('click', closeModal);
-  $('[data-act="edit"]', modal).addEventListener('click', () => openEdit(e));
-  $('[data-act="delete"]', modal).addEventListener('click', () => confirmDelete(e));
+  $('[data-act="edit"]')?.addEventListener('click', () => openChange(e, 'update'));
+  $('[data-act="delete"]')?.addEventListener('click', () => openChange(e, 'delete'));
+  $('[data-act="history"]')?.addEventListener('click', () => openHistory(e.id));
+  $('[data-act="retry"]')?.addEventListener('click', () => { closeModal(); flushOutbox(); });
+  $('[data-act="repeat"]')?.addEventListener('click', () => repeatEntry(e));
 }
 
-function openEdit(e) {
-  const cats = state.categories.map(
-    (c) => `<option value="${c.id}" ${String(c.id) === String(e.category_id) ? 'selected' : ''}>${c.name}</option>`,
-  );
-  openModal(`
-    <div class="modal__title">改一下</div>
-    <div class="modal__field">
-      <label class="modal__label">金额</label>
+function repeatEntry(e) {
+  if (state.saving || state.retrySave) return toast('请先完成当前保存操作。');
+  const fill = () => {
+    const [yuan, cents] = (e.amount_cents / 100).toFixed(2).split('.');
+    const cat = state.categories.find(c => String(c.id) === String(e.category_id) && c.direction === e.direction);
+    Object.assign(state.draft, {
+      yuan, dec: cents === '00' ? null : cents, direction: e.direction,
+      categoryId: cat?.id || null, note: e.note || '', date: todayStr(),
+    });
+    closeModal();
+    setView('add');
+    if (!cat) toast('原分类已归档，请重新选择分类。');
+  };
+  if (!draftWarning()) return fill();
+  openModal(`<div class="modal__title">替换尚未保存的输入？</div>
+    <div class="modal__note">${draftWarning()}</div>
+    <div class="modal__actions">
+      <button type="button" class="btn btn--ghost" data-close>取消</button>
+      <button type="button" class="btn btn--primary" id="replaceDraft">替换输入</button>
+    </div>`);
+  $('#replaceDraft').onclick = fill;
+}
+
+function describeEntry(e) {
+  const amount = (e.direction === 'income' ? '收入 ' : '支出 ') + fmtMoney(e.amount_cents);
+  return [e.occurred_on, e.category_name, amount, e.note, e.deleted_at ? '已删除' : ''].filter(Boolean).join(' · ');
+}
+
+async function openHistory(id) {
+  openModal(`<div class="modal__title">变更历史</div><div id="historyList" role="status">正在读取…</div>
+    <div class="modal__actions"><button type="button" class="btn btn--primary" data-close>关闭</button></div>`);
+  const list = $('#historyList');
+  try {
+    const { history } = await api('GET', '/api/entries/' + id + '/history', undefined, { networkOnly: true });
+    const verbs = { create: '新增', update: '修改', delete: '删除', restore: '恢复' };
+    list.innerHTML = history.map(h => `<div class="modal__note">
+      <p><b>${escapeAttr(h.actor_name || '家庭成员')} · ${verbs[h.action] || '操作'}</b></p>
+      <p>${new Date(h.created_at * 1000).toLocaleString('zh-CN', { hour12: false })}</p>
+      ${h.reason ? `<p>原因　${escapeAttr(h.reason)}</p>` : ''}
+      ${h.before ? `<p>原记录　${escapeAttr(describeEntry(h.before))}</p>` : ''}
+      ${h.after ? `<p>${h.before ? '变更后　' : ''}${escapeAttr(describeEntry(h.after))}</p>` : ''}
+      ${h.detail ? `<p>${escapeAttr(h.detail)}</p>` : ''}
+    </div>`).join('') || '<p class="hint">暂无变更历史。</p>';
+  } catch (err) {
+    list.textContent = looksOffline(err) ? '请联网查看变更历史。' : err.message;
+  }
+}
+
+function editFields(e) {
+  const cats = state.categories.filter(c => c.direction === e.direction);
+  if (!cats.some(c => String(c.id) === String(e.category_id))) {
+    cats.push({ id: e.category_id, name: (e.category_name || '历史分类') + '（已归档）' });
+  }
+  return `
+    <div class="modal__field"><label class="modal__label" for="editAmount">金额</label>
       <input class="input" id="editAmount" inputmode="decimal" value="${(e.amount_cents / 100).toFixed(2)}" />
     </div>
-    <div class="modal__field">
-      <label class="modal__label">备注</label>
-      <input class="input" id="editNote" maxlength="40" value="${escapeAttr(e.note || '')}" placeholder="写点什么" />
+    <div class="modal__field"><label class="modal__label" for="editNote">备注</label>
+      <input class="input" id="editNote" maxlength="120" value="${escapeAttr(e.note || '')}" placeholder="写点什么" />
     </div>
-    <div class="modal__field">
-      <label class="modal__label">分类</label>
-      <select class="select" id="editCategory">${cats.join('')}</select>
+    <div class="modal__field"><label class="modal__label" for="editCategory">分类</label>
+      <select class="select" id="editCategory">${cats.map(c =>
+        `<option value="${escapeAttr(c.id)}" ${String(c.id) === String(e.category_id) ? 'selected' : ''}>${escapeAttr(c.name)}</option>`).join('')}</select>
     </div>
-    <div class="modal__field">
-      <label class="modal__label">日期</label>
+    <div class="modal__field"><label class="modal__label" for="editDate">日期</label>
       <input class="input" id="editDate" type="date" value="${e.occurred_on}" />
-    </div>
-    <div class="modal__actions">
-      <button type="button" class="btn btn--ghost" data-act="cancel">取消</button>
-      <button type="button" class="btn btn--primary" data-act="save">保存</button>
-    </div>
-  `);
-
-  const modal = $('#modal');
-  $('[data-act="cancel"]', modal).addEventListener('click', closeModal);
-  $('[data-act="save"]', modal).addEventListener('click', async (ev) => {
-    const btn = ev.currentTarget;
-    const amount = Math.round(Number($('#editAmount', modal).value.replace(/[^\d.]/g, '')) * 100);
-    if (!amount || amount < 0) {
-      toast('金额要大于 0');
-      return;
-    }
-    btn.classList.add('is-loading');
-    btn.disabled = true;
-    try {
-      await api('PATCH', `/api/entries/${e.id}`, {
-        amountCents: amount,
-        note: $('#editNote', modal).value.trim(),
-        categoryId: $('#editCategory', modal).value,
-        occurredOn: $('#editDate', modal).value,
-      });
-      closeModal();
-      toast('改好了');
-      loadEntries();
-      loadStats();
-    } catch (err) {
-      btn.classList.remove('is-loading');
-      btn.disabled = false;
-      toast(looksOffline(err) ? '网络不通，改不了，先放一放' : err.message || '改不动，再试一次');
-    }
-  });
+    </div>`;
 }
 
-function confirmDelete(e) {
+function openChange(e, action) {
+  if (!canChange(e)) return;
+  const editing = action === 'update', deleting = action === 'delete';
+  const verb = editing ? '修改' : deleting ? '删除' : '恢复';
+  const epoch = sessionEpoch;
+  let version = e.version;
   openModal(`
-    <div class="modal__title">删掉这笔？</div>
-    <div class="modal__amount">${e.direction === 'income' ? '+' : '−'}${fmtMoney(e.amount_cents)}</div>
-    <div class="modal__meta"><span>${e.category_name} · ${e.occurred_on}</span></div>
-    <p class="muted" style="margin-top:10px">删掉后可以从这里撤销。</p>
+    <div class="modal__title">${verb}这笔账${editing ? '' : '？'}</div>
+    <div class="modal__note" id="entryConflict" role="alert" hidden></div>
+    ${editing ? editFields(e) : `<p class="modal__note">${escapeAttr(describeEntry(e))}</p>`}
+    ${deleting ? '<p class="hint">删除后可在家庭页的回收站恢复。</p>' : ''}
+    ${ownEntry(e) ? '' : `<div class="modal__field">
+      <label class="modal__label" for="changeReason">替${escapeAttr(e.author_name || '家人')}${verb}的原因（必填，将写入历史）</label>
+      <input class="input" id="changeReason" maxlength="120" required placeholder="例如，票据核对" />
+    </div>`}
     <div class="modal__actions">
-      <button type="button" class="btn btn--ghost" data-act="cancel">取消</button>
-      <button type="button" class="btn btn--danger" data-act="ok">删除</button>
+      <button type="button" class="btn btn--ghost" data-act="cancel" data-close>取消</button>
+      <button type="button" class="btn ${deleting ? 'btn--danger' : 'btn--primary'}" data-act="${editing ? 'save' : 'ok'}">${editing ? '保存' : verb}</button>
     </div>
   `);
-  const modal = $('#modal');
-  $('[data-act="cancel"]', modal).addEventListener('click', closeModal);
-  $('[data-act="ok"]', modal).addEventListener('click', async (ev) => {
-    const btn = ev.currentTarget;
-    btn.classList.add('is-loading');
+  const reason = $('#changeReason'), conflict = $('#entryConflict');
+  const btn = $('#modal [data-act="save"], #modal [data-act="ok"]');
+  btn.onclick = async () => {
+    if (reason && !reason.value.trim()) {
+      reason.focus();
+      toast('请填写代为' + verb + '的原因。');
+      return;
+    }
+    const body = { version, reason: reason?.value.trim() || '' };
+    if (editing) {
+      const text = $('#editAmount').value.trim();
+      const amount = Math.round(Number(text) * 100);
+      if (!/^\d+(?:\.\d{1,2})?$/.test(text) || amount < 1 || amount > 100000000) {
+        return toast('请输入大于 0 且不超过 100 万元的金额，最多两位小数。');
+      }
+      const occurredOn = $('#editDate').value;
+      if (!occurredOn) return toast('请选择日期。');
+      Object.assign(body, { amountCents: amount, note: $('#editNote').value.trim(), categoryId: $('#editCategory').value, occurredOn });
+    }
     btn.disabled = true;
     try {
-      await api('DELETE', `/api/entries/${e.id}`);
-      closeModal();
+      const result = await api(editing ? 'PATCH' : deleting ? 'DELETE' : 'POST',
+        '/api/entries/' + e.id + (action === 'restore' ? '/restore' : ''), body);
+      if (epoch !== sessionEpoch) return;
+      if (btn.isConnected) closeModal();
+      invalidateEntries();
       loadEntries();
       loadStats();
-      toast('已删除', {
+      if (!editing) loadBin();
+      toast('已' + verb, deleting ? {
         label: '撤销',
-        run: async () => {
-          try {
-            await api('POST', `/api/entries/${e.id}/restore`);
-            loadEntries();
-            loadStats();
-            toast('已恢复');
-          } catch {
-            toast('恢复失败');
-          }
-        },
-      });
+        run: () => openChange(result.entry || { ...e, version: result.version }, 'restore'),
+      } : null);
     } catch (err) {
-      btn.classList.remove('is-loading');
+      if (epoch !== sessionEpoch) return;
       btn.disabled = false;
-      toast(looksOffline(err) ? '网络不通，删不掉' : err.message || '删除失败');
+      if (err.data?.error === 'version_conflict' && err.data.current) {
+        const current = err.data.current;
+        const valid = (action === 'restore') === !!current.deleted_at;
+        version = current.version;
+        conflict.hidden = false;
+        conflict.textContent = '这笔账已变更。最新记录为 ' + describeEntry(current) + '。' +
+          (valid ? (editing ? '下方保留了你的草稿，请核对后再确认保存。' : '请核对后再确认操作。') : '当前状态不支持此操作，请关闭后核对。');
+        conflict.scrollIntoView({ block: 'nearest' });
+        btn.textContent = editing ? '确认保存草稿' : '确认' + verb;
+        btn.disabled = !valid;
+        loadEntries();
+        loadStats();
+        loadBin();
+      } else toast(looksOffline(err) ? '需要联网才能' + verb + '，请重试。' : err.message);
     }
-  });
+  };
 }
 
 /* -------------------------------------------------------------- 家庭管理 */
 
 async function generateInvite() {
+  if (state.me?.role !== 'owner') return;
   const btn = $('#genInvite');
   if (btn) {
     btn.classList.add('is-loading');
@@ -2276,7 +2602,7 @@ async function generateInvite() {
   }
   try {
     const data = await api('POST', '/api/household/invite', {});
-    state.invite = { code: data.code, expiresAt: data.expiresAt, left: data.ttlSeconds || 600, copied: false };
+    state.invite = { code: data.code, expiresAt: data.expiresAt || Math.floor(Date.now() / 1000) + 600, left: data.ttlSeconds || 600, copied: false };
     render();
     startInviteTimer();
   } catch (err) {
@@ -2292,7 +2618,7 @@ function startInviteTimer() {
   clearInterval(state.inviteTimer);
   state.inviteTimer = setInterval(() => {
     if (!state.invite) return clearInterval(state.inviteTimer);
-    state.invite.left -= 1;
+    state.invite.left = Math.min(state.invite.left - 1, state.invite.expiresAt - Math.floor(Date.now() / 1000));
     if (state.invite.left <= 0) {
       clearInterval(state.inviteTimer);
       state.invite = null;
@@ -2305,56 +2631,181 @@ function startInviteTimer() {
 }
 
 async function copyInvite() {
-  if (!state.invite) return;
+  const invite = state.invite;
+  if (!invite) return;
   try {
-    await navigator.clipboard.writeText(state.invite.code);
+    await navigator.clipboard.writeText(invite.code);
+    if (state.invite !== invite) return;
     state.invite.copied = true;
     const hint = $('#inviteHint');
     if (hint) hint.textContent = `还剩 ${state.invite.left} 秒失效 · 已复制`;
     toast('邀请码已复制');
   } catch {
-    toast(`邀请码：${state.invite.code}`);
+    if (state.invite === invite) toast(`邀请码：${invite.code}`);
+  }
+}
+
+let changingBook = false;
+function canLeaveBook() {
+  if (state.saving || flushing || changingBook || state.retrySave) {
+    toast('请先完成当前账目的保存或同步。');
+    return false;
+  }
+  if (readOutbox().length) {
+    toast('本账本还有待同步记录，请联网重试，确认上传后再操作。');
+    return false;
+  }
+  return true;
+}
+
+function draftWarning() {
+  return draftCents() || state.draft.note.trim() ? '<p>本次操作会清除尚未保存的输入。若要保留，请先返回记账页保存。</p>' : '';
+}
+
+async function changeBook(btn, path, payload, message) {
+  if (!canLeaveBook()) return;
+  const epoch = sessionEpoch;
+  changingBook = true;
+  btn.disabled = true;
+  btn.classList.add('is-loading');
+  try {
+    await api('POST', path, payload);
+    if (epoch !== sessionEpoch) return;
+    invalidateCache();
+    rememberBook('');
+    resetBook();
+    await boot();
+    if (state.me) toast(message + '，当前为「' + state.me.householdName + '」。');
+  } catch (err) {
+    if (epoch !== sessionEpoch) return;
+    changingBook = false;
+    btn.disabled = false;
+    btn.classList.remove('is-loading');
+    toast(looksOffline(err) ? '未收到回执，请联网刷新并核对当前账本。' : err.message);
+  }
+}
+
+function switchBook(id) {
+  const book = state.households.find(h => String(h.id) === id);
+  if (!book || !canLeaveBook()) return;
+  openModal(`<div class="modal__title">切换到「${escapeAttr(book.name)}」？</div>
+    <div class="modal__note"><p>原账本和记录会保留，可以随时切回。此账号在其他设备上的当前账本也会改变。</p>${draftWarning()}</div>
+    <div class="modal__actions">
+      <button class="btn btn--ghost" type="button" data-close>取消</button>
+      <button class="btn btn--primary" type="button" id="switchConfirm">确认切换</button>
+    </div>`);
+  $('#switchConfirm').onclick = ev => changeBook(ev.currentTarget, '/api/households/switch', { householdId: id }, '已切换');
+}
+
+function createBook() {
+  if (!canLeaveBook()) return;
+  openModal(`<div class="modal__title">新建空白账本</div>
+    <div class="modal__note"><p>创建后会切换到新账本。原账目仍留在原账本里，邀请家人时可以只分享新账本。</p>${draftWarning()}</div>
+    <div class="modal__field"><label class="modal__label" for="bookName">账本名称</label>
+      <input class="input" id="bookName" maxlength="24" placeholder="例如，两人生活" />
+    </div>
+    <div class="modal__actions">
+      <button type="button" class="btn btn--ghost" data-close>取消</button>
+      <button type="button" class="btn btn--primary" id="createConfirm">创建并切换</button>
+    </div>`);
+  $('#createConfirm').onclick = ev => {
+    const name = $('#bookName').value.trim();
+    if (!name) { $('#bookName').focus(); return toast('请输入账本名称。'); }
+    changeBook(ev.currentTarget, '/api/households', { name }, '创建成功');
+  };
+}
+
+async function refreshBooks(ev) {
+  const btn = ev.currentTarget;
+  btn.disabled = true;
+  try {
+    const [me, books] = await Promise.all([
+      api('GET', '/api/me', undefined, { networkOnly: true }),
+      api('GET', '/api/households', undefined, { networkOnly: true }),
+    ]);
+    if (bookId(me.user) !== bookId()) return boot();
+    if (me.members.length !== state.members.length || me.user.role !== 'owner') {
+      state.invite = null;
+      clearInterval(state.inviteTimer);
+    }
+    state.me = me.user;
+    state.members = me.members;
+    state.households = books.households;
+    cacheResponse(bookId(), '/api/me', me);
+    cacheResponse(bookId(), '/api/households', books);
+    paintShell();
+    loadBin();
+    loadEntries();
+    loadStats();
+    toast('家庭信息已刷新');
+  } catch (err) {
+    if (btn.isConnected) toast(looksOffline(err) ? '请联网刷新家庭信息。' : err.message);
+  } finally { btn.disabled = false; }
+}
+
+async function revokeInvite(ev) {
+  const btn = ev.currentTarget;
+  btn.disabled = true;
+  try {
+    await api('POST', '/api/household/revoke', {});
+    clearInterval(state.inviteTimer);
+    state.invite = null;
+    render();
+    toast('邀请码已撤销');
+  } catch (err) {
+    btn.disabled = false;
+    if (btn.isConnected) toast(err.message);
   }
 }
 
 async function joinHousehold() {
-  const input = $('#joinCode');
-  const code = (input?.value || '').trim().toUpperCase();
-  if (code.length !== 6) {
-    toast('邀请码是 6 位');
-    return;
-  }
+  if (!canLeaveBook()) return;
+  const code = ($('#joinCode')?.value || '').trim().toUpperCase();
+  if (code.length !== 6) return toast('邀请码是 6 位');
   const btn = $('#joinHousehold');
-  if (btn) {
-    btn.classList.add('is-loading');
-    btn.disabled = true;
-  }
+  const epoch = sessionEpoch;
+  btn.disabled = true;
   try {
-    await api('POST', '/api/household/join', { code });
-    toast('加入成功');
-    await boot();
-    setView('list');
+    const preview = await api('POST', '/api/household/preview', { code });
+    if (epoch !== sessionEpoch || state.view !== 'me') return;
+    openModal(`
+      <div class="modal__title">${preview.already ? '切换到' : '加入'}「${escapeAttr(preview.householdName)}」？</div>
+      <div class="modal__note">
+        <p>邀请人　${escapeAttr(preview.inviterName)} · 当前 ${preview.memberCount} 人</p>
+        <p>加入后可以看到这本账的全部共享历史。你在此记下的账也会向所有成员公开。</p>
+        <p>你的私人账本仍会保留，原有账目不会合并。你可在家庭页切换账本。</p>
+        ${draftWarning()}
+      </div>
+      <div class="modal__actions">
+        <button type="button" class="btn btn--ghost" data-close>取消</button>
+        <button type="button" class="btn btn--primary" id="joinConfirm">${preview.already ? '确认切换' : '确认加入'}</button>
+      </div>`);
+    $('#joinConfirm').onclick = ev => changeBook(ev.currentTarget, '/api/household/join', { code }, preview.already ? '已切换' : '加入成功');
   } catch (err) {
-    if (btn) {
-      btn.classList.remove('is-loading');
-      btn.disabled = false;
-    }
-    toast(err.message || '邀请码不对或已过期');
-  }
+    if (epoch === sessionEpoch) toast(looksOffline(err) ? '请联网核对邀请。' : err.message);
+  } finally { btn.disabled = false; }
 }
 
-async function doLogout() {
-  try {
-    await api('POST', '/api/auth/logout', {});
-  } catch {
-    /* 离线也要能退出 */
-  }
-  state.me = null;
-  state.entries = [];
-  state.stats = null;
-  state.invite = null;
-  clearInterval(state.inviteTimer);
-  showAuth();
+function doLogout() {
+  if (state.saving || changingBook || state.retrySave) return toast('请先完成当前保存操作。');
+  const n = readOutbox().length;
+  const leave = () => {
+    rememberBook(LOCKED);
+    invalidateCache();
+    showAuth();
+    void finishLogout();
+  };
+  if (!n && !draftWarning()) return leave();
+  openModal(`<div class="modal__title">退出登录？</div>
+    <div class="modal__note">
+      ${n ? `<p>还有 ${n} 笔待同步，仅保存在这台设备上。退出后需要在本机登录同一账号、切回同一账本再同步。清除浏览器数据会丢失这些记录。</p>` : ''}
+      ${draftWarning()}
+    </div>
+    <div class="modal__actions">
+      <button type="button" class="btn btn--ghost" data-close>返回</button>
+      <button type="button" class="btn btn--danger" id="logoutConfirm">${n ? '保留待传并退出' : '确认退出'}</button>
+    </div>`);
+  $('#logoutConfirm').onclick = leave;
 }
 
 /* ------------------------------------------------------------ 改资料 */
@@ -2545,6 +2996,7 @@ function openProfileEditor() {
       state.members = state.members.map((m) =>
         String(m.id) === String(state.me.id) ? { ...m, display_name: newName, avatar: picked } : m,
       );
+      cacheResponse(bookId(), '/api/me', { user: state.me, members: state.members });
       closeModal();
       paintShell();
       render();
@@ -2640,78 +3092,43 @@ function encoderTypes() {
 
 /* ------------------------------------------------------------ 退出家庭 */
 
-function openLeaveDialog() {
-  const me = state.me || {};
-  const isOwner = me.role === 'owner';
-  const others = state.members.filter((m) => String(m.id) !== String(me.id));
-  const multi = others.length > 0;
-  const myCount = (state.entries || []).filter((e) => String(e.created_by) === String(me.id)).length;
-
-  const title = multi ? '退出这个账本？' : '换一个新账本？';
-
-  const lines = [];
-  if (multi && isOwner) {
-    lines.push(
-      `这个账本一共 ${state.members.length} 人。退出后创建者会转给最早加入的「${others[0].display_name}」，账本本身不会消失。`,
-    );
-    lines.push(`你这段时间记的 ${myCount} 笔会留在原账本里，你之后看不到它们。`);
-  } else if (multi) {
-    lines.push(`这个账本还有 ${others.length} 位家人。退出后你就看不到这个账本里的账目了。`);
-    lines.push(`你自己记的账会跟着你走，${others.map((o) => o.display_name).join('、')} 记的你之后看不到了。`);
-  } else {
-    lines.push('这个账本只有你一个人。换新账本时，你的账目、分类和统计会一起搬过去，不会丢。');
-    lines.push('新账本还是叫「我的账本」，你可以随时在「我的」里再换名字。');
-  }
-
-  const confirmText = multi
-    ? '我知道退出后看不到原来那本账了'
-    : '我知道会换成一个新账本';
-
-  showModal(
-    `
-    <div class="modal__card" role="dialog" aria-modal="true" aria-labelledby="leaveTitle" aria-describedby="leaveDesc">
-      <h2 class="modal__title" id="leaveTitle">${title}</h2>
-      <div class="modal__note" id="leaveDesc">
-        ${lines.map((l) => `<p>${l}</p>`).join('')}
-      </div>
-      <label class="checkrow">
-        <input type="checkbox" id="leaveConfirm" />
-        <span>${confirmText}</span>
-      </label>
-      <div class="modal__actions">
-        <button type="button" class="btn btn--ghost" data-close id="leaveCancel">再想想</button>
-        <button type="button" class="btn btn--danger" id="leaveDo" disabled>确认退出</button>
-      </div>
-    </div>
-  `,
-    '#leaveCancel',
-  );
-
-  const check = $('#leaveConfirm');
-  const doBtn = $('#leaveDo');
-  check.addEventListener('change', () => {
-    doBtn.disabled = !check.checked;
-  });
-
-  doBtn.addEventListener('click', async () => {
-    doBtn.disabled = true;
-    doBtn.setAttribute('aria-busy', 'true');
-    doBtn.classList.add('is-loading');
-    try {
-      await api('POST', '/api/household/leave', { confirm: true });
-      invalidateCache(['/api/me', '/api/categories', '/api/entries', '/api/stats']);
-      state.draft.categoryId = null;
-      state.bin = [];
-      closeModal();
-      toast('已退出，换到新账本了');
-      await boot();
-    } catch (err) {
-      doBtn.disabled = false;
-      doBtn.removeAttribute('aria-busy');
-      doBtn.classList.remove('is-loading');
-      toast(err.message || '退出失败');
-    }
-  });
+async function openLeaveDialog() {
+  if (!canLeaveBook()) return;
+  const btn = $('[data-leave-household]');
+  const epoch = sessionEpoch;
+  btn.disabled = true;
+  try {
+    const info = await api('GET', '/api/household/leave', undefined, { networkOnly: true });
+    if (epoch !== sessionEpoch || state.view !== 'me') return;
+    if (!info.canLeave) return toast('只剩你一人，原账本已保留，可新建或切换账本。');
+    const next = info.transferTo;
+    showModal(`
+      <div class="modal__card" role="dialog" aria-modal="true" aria-labelledby="leaveTitle" aria-describedby="leaveDesc">
+        <h2 class="modal__title" id="leaveTitle">退出「${escapeAttr(info.householdName)}」？</h2>
+        <div class="modal__note" id="leaveDesc">
+          <p>共 ${info.totalCount} 笔共享记录，其中你记的 ${info.myEntryCount} 笔会留在原账本，作者不变。退出后你将无法查看这本账。</p>
+          ${next ? `<p>创建者身份会交给「${escapeAttr(next.displayName)}」，现有邀请码失效。</p>` : ''}
+          <p>你的私人账本会保留。退出后切换到「${escapeAttr(info.nextHouseholdName)}」。如需留存记录，请先去明细导出。</p>
+          ${draftWarning()}
+        </div>
+        <label class="checkrow">
+          <input type="checkbox" id="leaveConfirm" />
+          <span>我确认共享历史留在原账本${next ? '，并同意交接创建者身份' : ''}</span>
+        </label>
+        <div class="modal__actions">
+          <button type="button" class="btn btn--ghost" data-close id="leaveCancel">再想想</button>
+          <button type="button" class="btn btn--danger" id="leaveDo" disabled>确认退出</button>
+        </div>
+      </div>`, '#leaveCancel');
+    const check = $('#leaveConfirm'), leave = $('#leaveDo');
+    check.onchange = () => { leave.disabled = !check.checked; };
+    leave.onclick = () => {
+      if (check.checked) changeBook(leave, '/api/household/leave',
+        { confirm: true, householdId: info.householdId, transferTo: next?.id }, '已退出家庭');
+    };
+  } catch (err) {
+    if (epoch === sessionEpoch) toast(looksOffline(err) ? '需要联网核对共享记录。' : err.message);
+  } finally { btn.disabled = false; }
 }
 
 /* ------------------------------------------------------------ 实体键盘 */
@@ -2754,7 +3171,17 @@ if ('serviceWorker' in navigator) {
 
 /* ------------------------------------------------------------------ 入口 */
 
-onUnauthorized = () => showAuth();
+const orchard = createOrchard({ state, api, render, setView, setRange, rangeNameCN,
+  fmtMoney, fmtMonthCN, queryFor, catIcon, escapeAttr, todayStr, showModal,
+  closeModal, toast, invalidateCache, icon, loadEntries, loadStats });
+const { setupOrchard, clearOrchard, afterOrchardSave } = orchard;
 
+onUnauthorized = () => {
+  rememberBook(LOCKED);
+  invalidateCache();
+  showAuth();
+};
+
+invalidateCache([]); // 丢弃未区分账号的旧版读取缓存
 setAuthMode('login');
 boot();

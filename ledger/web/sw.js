@@ -9,19 +9,22 @@
  * 改了前端资源记得把 VERSION 加一，否则旧缓存会一直喂老文件。
  */
 
-const VERSION = 'v13';
+const VERSION = 'v14';
 const SHELL_CACHE = `ledger-shell-${VERSION}`;
 
 const SHELL = [
   '/',
   '/index.html',
-  '/styles.css?v=13',
-  '/lake.webp',
-  '/app.js?v=13',
+  '/styles.css?v=14',
+  '/art/orchard.webp',
+  '/orchard.css?v=14',
+  '/orchard.js?v=14',
+  '/icons/orchard.svg',
+  '/app.js?v=14',
   '/lunar.js',
   '/manifest.webmanifest',
-  '/icons/icon-192.png',
-  '/icons/icon-512.png',
+  '/icons/orchard-192.png',
+  '/icons/orchard-512.png',
 ];
 
 self.addEventListener('install', (event) => {
@@ -29,7 +32,6 @@ self.addEventListener('install', (event) => {
     caches
       .open(SHELL_CACHE)
       .then((cache) => cache.addAll(SHELL))
-      .catch(() => {})
       .then(() => self.skipWaiting()),
   );
 });

@@ -76,3 +76,29 @@ CREATE TABLE IF NOT EXISTS entry_log (            -- 变更历史：谁改了什
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_entry_log_entry ON entry_log(entry_id);
+
+-- V14 只增表。存量库可重复运行本文件，保留原账本、编号和历史。
+-- 记录版本用该笔 entry_log 的条数，未留历史的旧记录从 0 开始。
+CREATE TABLE IF NOT EXISTS active_households (
+  user_id      TEXT PRIMARY KEY,
+  household_id TEXT NOT NULL,
+  FOREIGN KEY (household_id, user_id)
+    REFERENCES household_members(household_id, user_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS monthly_budgets (
+  household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  month        TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL CHECK (amount_cents BETWEEN 1 AND 100000000),
+  PRIMARY KEY (household_id, month)
+);
+
+CREATE TABLE IF NOT EXISTS household_log (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  actor_id     TEXT NOT NULL REFERENCES users(id),
+  action       TEXT NOT NULL,
+  detail       TEXT NOT NULL DEFAULT '',
+  created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_household_log ON household_log(household_id, id);

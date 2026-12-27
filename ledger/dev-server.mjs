@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 const ROOT = fileURLToPath(new URL('.', import.meta.url));
-const DB_PATH = join(ROOT, '.dev.db');
+const DB_PATH = process.env.V14_DB_PATH || join(ROOT, '.dev.db');
 const WEB_DIR = join(ROOT, 'web');
 const PORT = Number(process.env.PORT || 8787);
 const PEPPER = process.env.AUTH_PEPPER || 'dev-only-pepper-change-me';
@@ -67,9 +67,20 @@ class LocalD1 {
     return new LocalStatement(this.db, sql);
   }
   async batch(statements) {
-    const out = [];
-    for (const s of statements) out.push(await s.run());
-    return out;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const results = statements.map(({ sql, params }) => {
+        const stmt = this.db.prepare(sql);
+        if (stmt.columns().length) return { success: true, results: stmt.all(...params), meta: {} };
+        const r = stmt.run(...params);
+        return { success: true, results: [], meta: { changes: r.changes, last_row_id: r.lastInsertRowid } };
+      });
+      this.db.exec('COMMIT');
+      return results;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
   async exec(sql) {
     this.db.exec(sql);
@@ -153,7 +164,7 @@ const server = createServer(async (req, res) => {
     const response = await worker.fetch(request, env, {});
     const out = Buffer.from(await response.arrayBuffer());
     const setCookie = response.headers.get('set-cookie');
-    const resHeaders = { 'content-type': response.headers.get('content-type') || 'application/json' };
+    const resHeaders = { 'cache-control': 'no-store', 'content-type': response.headers.get('content-type') || 'application/json' };
     if (setCookie) resHeaders['set-cookie'] = setCookie;
     res.writeHead(response.status, resHeaders);
     res.end(out);
